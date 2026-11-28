@@ -18,19 +18,6 @@ from config import (
 )
 from database import db, log_activity, query_all, query_one, utcnow
 from routes.util import api, error, latest_job, load_zones, map_transform, normalize_points, read_json, within
-from services.auth import (
-    can_access_hazard,
-    can_access_inspection,
-    can_access_video,
-    get_current_user,
-    has_site_access,
-    log_audit,
-    login_required,
-    notify_site_roles,
-    notify_user,
-    roles_required,
-    user_site_ids,
-)
 from services.media import extract_frame_jpeg
 from services.geometry import point_in_polygon, point_to_polyline_distance
 from services.route_analyzer import compare_routes, compute_homography, evaluate_zones
@@ -41,82 +28,51 @@ def _site(conn, site_id):
 
 
 @api.get("/sites")
-@login_required
 def list_sites():
-    user = get_current_user()
     with db() as conn:
-        allowed_ids = user_site_ids(conn, user)
-        if not allowed_ids:
-            return jsonify({"sites": []})
-        placeholders = ",".join("?" * len(allowed_ids))
-        sites = query_all(conn, f"SELECT * FROM sites WHERE id IN ({placeholders}) ORDER BY id", allowed_ids)
+        sites = query_all(conn, "SELECT * FROM sites ORDER BY id")
         for site in sites:
-            v_rows = query_all(conn, "SELECT * FROM videos WHERE site_id = ?", (site["id"],))
-            i_rows = query_all(conn, "SELECT * FROM inspections WHERE site_id = ?", (site["id"],))
-            site["video_count"] = sum(1 for v in v_rows if can_access_video(conn, user, v))
-            site["inspection_count"] = sum(1 for i in i_rows if can_access_inspection(conn, user, i))
+            site["video_count"] = conn.execute(
+                "SELECT COUNT(*) FROM videos WHERE site_id = ?", (site["id"],)
+            ).fetchone()[0]
+            site["inspection_count"] = conn.execute(
+                "SELECT COUNT(*) FROM inspections WHERE site_id = ?", (site["id"],)
+            ).fetchone()[0]
     return jsonify({"sites": sites})
 
 
 @api.post("/sites")
-@roles_required("admin", "supervisor")
 def create_site():
-    user = get_current_user()
     payload = request.get_json(silent=True) or {}
     name = (payload.get("name") or "").strip()
     if not name:
         return error("Site name is required.", 400)
     with db() as conn:
-        now = utcnow()
         cursor = conn.execute(
-            """
-            INSERT INTO sites (name, location, description, created_by, entry_status, safety_announcements, created_at)
-            VALUES (?, ?, ?, ?, 'open', ?, ?)
-            """,
-            (
-                name,
-                (payload.get("location") or "").strip(),
-                (payload.get("description") or "").strip(),
-                user["id"],
-                (payload.get("safety_announcements") or "").strip(),
-                now,
-            ),
+            "INSERT INTO sites (name, location, description, created_at) VALUES (?, ?, ?, ?)",
+            (name, (payload.get("location") or "").strip(), (payload.get("description") or "").strip(), utcnow()),
         )
-        site_id = cursor.lastrowid
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO site_members (site_id, user_id, assigned_role, assigned_by, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (site_id, user["id"], user["role"], user["id"], now),
-        )
-        site = _site(conn, site_id)
-        log_audit(conn, user["id"], "site_created", site_id=site_id, record_type="site", record_id=site_id, details=name)
-        log_activity(conn, "site_created", f"Registered site {name}.", site_id=site_id)
+        site = _site(conn, cursor.lastrowid)
+        log_activity(conn, "site_created", f"Registered site {name}.", site_id=site["id"])
     return jsonify(site), 201
 
 
 @api.put("/sites/<int:site_id>")
-@roles_required("admin", "supervisor")
 def update_site(site_id: int):
-    user = get_current_user()
     payload = request.get_json(silent=True) or {}
     with db() as conn:
         current = _site(conn, site_id)
         if not current:
             return error("Site not found.", 404)
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
         name = (payload.get("name") or current["name"]).strip()
         if not name:
             return error("Site name is required.", 400)
         conn.execute(
-            "UPDATE sites SET name = ?, location = ?, description = ?, safety_announcements = ? WHERE id = ?",
+            "UPDATE sites SET name = ?, location = ?, description = ? WHERE id = ?",
             (
                 name,
                 payload.get("location", current["location"]),
                 payload.get("description", current["description"]),
-                payload.get("safety_announcements", current.get("safety_announcements") or ""),
                 site_id,
             ),
         )
@@ -126,20 +82,15 @@ def update_site(site_id: int):
 
 
 @api.delete("/sites/<int:site_id>")
-@roles_required("admin", "supervisor")
 def delete_site(site_id: int):
-    user = get_current_user()
     with db() as conn:
         site = _site(conn, site_id)
         if not site:
             return error("Site not found.", 404)
-        if user["role"] != "admin" and site.get("created_by") != user["id"]:
-            return error("Only the site creator or an admin can delete this site.", 403)
         remaining = conn.execute("SELECT COUNT(*) FROM sites").fetchone()[0]
         if remaining <= 1:
             return error("Keep at least one site so footage has somewhere to live.", 400)
         conn.execute("DELETE FROM sites WHERE id = ?", (site_id,))
-        log_audit(conn, user["id"], "site_deleted", record_type="site", record_id=site_id, details=site["name"])
         log_activity(conn, "site_deleted", f"Deleted site {site['name']}.")
     return jsonify({"deleted": site_id})
 
@@ -157,22 +108,16 @@ def _public_map(row: dict | None) -> dict | None:
 
 
 @api.get("/sites/<int:site_id>/map")
-@login_required
 def get_map(site_id: int):
-    user = get_current_user()
     with db() as conn:
         if not _site(conn, site_id):
             return error("Site not found.", 404)
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
         row = query_one(conn, "SELECT * FROM site_maps WHERE site_id = ?", (site_id,))
     return jsonify({"map": _public_map(row)})
 
 
 @api.post("/sites/<int:site_id>/map")
-@roles_required("admin", "supervisor")
 def upload_map(site_id: int):
-    user = get_current_user()
     upload = request.files.get("file")
     if upload is None or not upload.filename:
         return error("Choose an aerial image.", 400)
@@ -182,8 +127,6 @@ def upload_map(site_id: int):
     with db() as conn:
         if not _site(conn, site_id):
             return error("Site not found.", 404)
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
     stored = uploads_dir() / "maps" / f"site-{site_id}-{uuid.uuid4().hex}{extension}"
     stored.parent.mkdir(parents=True, exist_ok=True)
     upload.save(stored)
@@ -243,22 +186,16 @@ def upload_map(site_id: int):
 
 
 @api.post("/sites/<int:site_id>/map/from-frame")
-@roles_required("admin", "supervisor")
 def map_from_frame(site_id: int):
-    user = get_current_user()
     payload = request.get_json(silent=True) or {}
     video_id = payload.get("video_id")
     timestamp = float(payload.get("timestamp") or 0)
     if not video_id:
         return error("Choose a video frame to use as the map background.", 400)
     with db() as conn:
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
         video = query_one(conn, "SELECT * FROM videos WHERE id = ? AND site_id = ?", (video_id, site_id))
-        if not video:
-            return error("Video not found on this site.", 404)
-        if not can_access_video(conn, user, video):
-            return error("You do not have access to this video.", 403)
+    if not video:
+        return error("Video not found on this site.", 404)
     jpeg = extract_frame_jpeg(Path(video["path"]), timestamp, max_width=1920)
     stored = uploads_dir() / "maps" / f"site-{site_id}-frame-{uuid.uuid4().hex[:10]}.jpg"
     stored.parent.mkdir(parents=True, exist_ok=True)
@@ -329,12 +266,8 @@ def map_from_frame(site_id: int):
 
 
 @api.get("/sites/<int:site_id>/map/image")
-@login_required
 def map_image(site_id: int):
-    user = get_current_user()
     with db() as conn:
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site map.", 403)
         row = query_one(conn, "SELECT * FROM site_maps WHERE site_id = ?", (site_id,))
     if not row or not row.get("image_path"):
         return error("No site image has been uploaded.", 404)
@@ -343,9 +276,7 @@ def map_image(site_id: int):
 
 
 @api.post("/sites/<int:site_id>/calibration")
-@roles_required("admin", "supervisor")
 def calibrate(site_id: int):
-    user = get_current_user()
     payload = request.get_json(silent=True) or {}
     pairs = payload.get("pairs") or []
     try:
@@ -354,8 +285,6 @@ def calibrate(site_id: int):
         return error(str(exc), 400)
     meters = payload.get("meters_per_pixel")
     with db() as conn:
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
         row = query_one(conn, "SELECT * FROM site_maps WHERE site_id = ?", (site_id,))
         if not row:
             return error("Upload a map image before calibrating.", 400)
@@ -386,12 +315,8 @@ def calibrate(site_id: int):
 
 
 @api.delete("/sites/<int:site_id>/calibration")
-@roles_required("admin", "supervisor")
 def clear_calibration(site_id: int):
-    user = get_current_user()
     with db() as conn:
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
         row = query_one(conn, "SELECT * FROM site_maps WHERE site_id = ?", (site_id,))
         if not row:
             return error("No map to update.", 404)
@@ -405,9 +330,7 @@ def clear_calibration(site_id: int):
 
 
 @api.get("/sites/<int:site_id>/pins")
-@login_required
 def list_pins(site_id: int):
-    user = get_current_user()
     space = request.args.get("space")
     sql = "SELECT * FROM map_pins WHERE site_id = ?"
     params: list = [site_id]
@@ -416,15 +339,11 @@ def list_pins(site_id: int):
         params.append(space)
     sql += " ORDER BY id"
     with db() as conn:
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
         return jsonify({"pins": query_all(conn, sql, params)})
 
 
 @api.post("/sites/<int:site_id>/pins")
-@roles_required("admin", "supervisor", "safety_officer")
 def create_pin(site_id: int):
-    user = get_current_user()
     payload = request.get_json(silent=True) or {}
     label = (payload.get("label") or "").strip()
     if not label:
@@ -434,8 +353,6 @@ def create_pin(site_id: int):
     with db() as conn:
         if not _site(conn, site_id):
             return error("Site not found.", 404)
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
         cursor = conn.execute(
             """
             INSERT INTO map_pins (site_id, label, pin_type, x, y, z, space, notes, created_at)
@@ -459,30 +376,22 @@ def create_pin(site_id: int):
 
 
 @api.delete("/pins/<int:pin_id>")
-@roles_required("admin", "supervisor", "safety_officer")
 def delete_pin(pin_id: int):
-    user = get_current_user()
     with db() as conn:
         pin = query_one(conn, "SELECT * FROM map_pins WHERE id = ?", (pin_id,))
         if not pin:
             return error("Pin not found.", 404)
-        if not has_site_access(conn, user, pin["site_id"]):
-            return error("You do not have access to this site.", 403)
         conn.execute("DELETE FROM map_pins WHERE id = ?", (pin_id,))
         log_activity(conn, "pin_deleted", f"Removed pin {pin['label']}.", site_id=pin["site_id"])
     return jsonify({"deleted": pin_id})
 
 
 @api.get("/sites/<int:site_id>/access-points")
-@login_required
 def list_access_points(site_id: int):
     """Return entrance and exit pins with blocked status based on blocked_entrance zones/changes."""
-    user = get_current_user()
     with db() as conn:
         if not _site(conn, site_id):
             return error("Site not found.", 404)
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
         pins = query_all(
             conn,
             "SELECT * FROM map_pins WHERE site_id = ? AND space = 'map2d' AND pin_type IN ('entrance', 'exit') ORDER BY id",
@@ -514,19 +423,13 @@ def list_access_points(site_id: int):
 
 
 @api.get("/sites/<int:site_id>/zones")
-@login_required
 def list_zones(site_id: int):
-    user = get_current_user()
     with db() as conn:
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
         return jsonify({"zones": load_zones(conn, site_id)})
 
 
 @api.post("/sites/<int:site_id>/zones")
-@roles_required("admin", "supervisor", "safety_officer")
 def create_zone(site_id: int):
-    user = get_current_user()
     payload = request.get_json(silent=True) or {}
     name = (payload.get("name") or "").strip()
     zone_type = payload.get("zone_type") or "restricted"
@@ -544,8 +447,6 @@ def create_zone(site_id: int):
     with db() as conn:
         if not _site(conn, site_id):
             return error("Site not found.", 404)
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
         cursor = conn.execute(
             "INSERT INTO zones (site_id, name, zone_type, polygon, created_at) VALUES (?, ?, ?, ?, ?)",
             (site_id, name, zone_type, json.dumps(polygon), utcnow()),
@@ -557,44 +458,27 @@ def create_zone(site_id: int):
 
 
 @api.delete("/zones/<int:zone_id>")
-@roles_required("admin", "supervisor", "safety_officer")
 def delete_zone(zone_id: int):
-    user = get_current_user()
     with db() as conn:
         zone = query_one(conn, "SELECT * FROM zones WHERE id = ?", (zone_id,))
         if not zone:
             return error("Zone not found.", 404)
-        if not has_site_access(conn, user, zone["site_id"]):
-            return error("You do not have access to this site.", 403)
         conn.execute("DELETE FROM zones WHERE id = ?", (zone_id,))
         log_activity(conn, "zone_deleted", f"Removed zone {zone['name']}.", site_id=zone["site_id"])
     return jsonify({"deleted": zone_id})
 
 
 @api.get("/sites/<int:site_id>/routes")
-@login_required
 def list_routes(site_id: int):
-    user = get_current_user()
     with db() as conn:
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
-        if user["role"] == "worker":
-            routes = query_all(
-                conn,
-                "SELECT * FROM routes WHERE site_id = ? AND approval_status = 'approved' ORDER BY id",
-                (site_id,),
-            )
-        else:
-            routes = query_all(conn, "SELECT * FROM routes WHERE site_id = ? ORDER BY id", (site_id,))
+        routes = query_all(conn, "SELECT * FROM routes WHERE site_id = ? ORDER BY id", (site_id,))
     for route in routes:
         route["points"] = json.loads(route["points"])
     return jsonify({"routes": routes})
 
 
 @api.post("/sites/<int:site_id>/routes")
-@roles_required("admin", "supervisor")
 def create_route(site_id: int):
-    user = get_current_user()
     payload = request.get_json(silent=True) or {}
     name = (payload.get("name") or "").strip()
     points = payload.get("points") or []
@@ -609,17 +493,14 @@ def create_route(site_id: int):
     with db() as conn:
         if not _site(conn, site_id):
             return error("Site not found.", 404)
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
         cursor = conn.execute(
             """
-            INSERT INTO routes (site_id, inspection_id, created_by, name, entrance, destination, points, width, approval_status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+            INSERT INTO routes (site_id, inspection_id, name, entrance, destination, points, width, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 site_id,
                 payload.get("inspection_id"),
-                user["id"],
                 name,
                 (payload.get("entrance") or "").strip(),
                 (payload.get("destination") or "").strip(),
@@ -642,16 +523,12 @@ def create_route(site_id: int):
 
 
 @api.put("/routes/<int:route_id>")
-@roles_required("admin", "supervisor")
 def update_route(route_id: int):
-    user = get_current_user()
     payload = request.get_json(silent=True) or {}
     with db() as conn:
         route = query_one(conn, "SELECT * FROM routes WHERE id = ?", (route_id,))
         if not route:
             return error("Route not found.", 404)
-        if not has_site_access(conn, user, route["site_id"]):
-            return error("You do not have access to this site.", 403)
         try:
             points = normalize_points(payload.get("points", json.loads(route["points"])))
         except (TypeError, ValueError) as exc:
@@ -679,82 +556,12 @@ def update_route(route_id: int):
     return jsonify(updated)
 
 
-@api.post("/routes/<int:route_id>/approval")
-@roles_required("admin", "supervisor")
-def approve_route(route_id: int):
-    user = get_current_user()
-    payload = request.get_json(silent=True) or {}
-    status = (payload.get("approval_status") or "").strip().lower()
-    if status not in {"approved", "rejected", "pending"}:
-        return error("Approval status must be approved, rejected or pending.", 400)
-    with db() as conn:
-        route = query_one(conn, "SELECT * FROM routes WHERE id = ?", (route_id,))
-        if not route:
-            return error("Route not found.", 404)
-        if not has_site_access(conn, user, route["site_id"]):
-            return error("You do not have access to this site.", 403)
-        now = utcnow() if status == "approved" else None
-        conn.execute(
-            "UPDATE routes SET approval_status = ?, approved_by = ?, approved_at = ? WHERE id = ?",
-            (status, user["id"] if status == "approved" else None, now, route_id),
-        )
-        updated = query_one(conn, "SELECT * FROM routes WHERE id = ?", (route_id,))
-        log_audit(conn, user["id"], f"route_{status}", site_id=route["site_id"], record_type="route", record_id=route_id)
-        log_activity(conn, f"route_{status}", f"Marked route '{route['name']}' as {status}.", site_id=route["site_id"], payload={"route_id": route_id})
-        if status == "approved":
-            notify_site_roles(
-                conn,
-                route["site_id"],
-                ("worker", "safety_officer", "project_manager"),
-                "Approved walking route published",
-                f"{route['name']} ({route.get('entrance') or 'Gate'} -> {route.get('destination') or 'Work Area'}) is approved for use.",
-                exclude_user_id=user["id"],
-                link_path="/worker/routes",
-            )
-    updated["points"] = json.loads(updated["points"])
-    return jsonify(updated)
-
-
-@api.post("/routes/<int:route_id>/recommend")
-@roles_required("admin", "supervisor", "safety_officer")
-def recommend_route_change(route_id: int):
-    user = get_current_user()
-    payload = request.get_json(silent=True) or {}
-    note = (payload.get("safety_recommendation") or "").strip()
-    if not note:
-        return error("Enter a safety recommendation.", 400)
-    with db() as conn:
-        route = query_one(conn, "SELECT * FROM routes WHERE id = ?", (route_id,))
-        if not route:
-            return error("Route not found.", 404)
-        if not has_site_access(conn, user, route["site_id"]):
-            return error("You do not have access to this site.", 403)
-        conn.execute("UPDATE routes SET safety_recommendation = ? WHERE id = ?", (note, route_id))
-        updated = query_one(conn, "SELECT * FROM routes WHERE id = ?", (route_id,))
-        log_audit(conn, user["id"], "route_safety_recommended", site_id=route["site_id"], record_type="route", record_id=route_id, details=note)
-        notify_site_roles(
-            conn,
-            route["site_id"],
-            ("supervisor",),
-            f"Route safety recommendation — {route['name']}",
-            f"{user.get('full_name') or user['name']}: {note}",
-            exclude_user_id=user["id"],
-            link_path="/routes",
-        )
-    updated["points"] = json.loads(updated["points"])
-    return jsonify(updated)
-
-
 @api.delete("/routes/<int:route_id>")
-@roles_required("admin", "supervisor")
 def delete_route(route_id: int):
-    user = get_current_user()
     with db() as conn:
         route = query_one(conn, "SELECT * FROM routes WHERE id = ?", (route_id,))
         if not route:
             return error("Route not found.", 404)
-        if not has_site_access(conn, user, route["site_id"]):
-            return error("You do not have access to this site.", 403)
         conn.execute("DELETE FROM routes WHERE id = ?", (route_id,))
         log_activity(conn, "route_deleted", f"Deleted route {route['name']}.", site_id=route["site_id"])
     return jsonify({"deleted": route_id})
@@ -777,19 +584,11 @@ def _tracking_bundle(video_id: int, site_id: int):
 
 
 @api.post("/sites/<int:site_id>/evaluate")
-@roles_required("admin", "supervisor", "safety_officer")
 def evaluate(site_id: int):
-    user = get_current_user()
     payload = request.get_json(silent=True) or {}
     video_id = payload.get("video_id")
     if not video_id:
         return error("Select a video to evaluate.", 400)
-    with db() as conn:
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
-        vid_row = query_one(conn, "SELECT * FROM videos WHERE id = ? AND site_id = ?", (video_id, site_id))
-        if vid_row and not can_access_video(conn, user, vid_row):
-            return error("You do not have access to this video.", 403)
     tracking, site_map, zones, problem = _tracking_bundle(video_id, site_id)
     if problem:
         return error(problem, 400)
@@ -839,21 +638,13 @@ def evaluate(site_id: int):
 
 
 @api.post("/routes/compare")
-@roles_required("admin", "supervisor", "safety_officer")
 def compare():
-    user = get_current_user()
     payload = request.get_json(silent=True) or {}
     site_id = payload.get("site_id")
     video_id = payload.get("video_id")
     route_ids = payload.get("route_ids") or []
     if not site_id or not video_id:
         return error("Site and video are required.", 400)
-    with db() as conn:
-        if not has_site_access(conn, user, int(site_id)):
-            return error("You do not have access to this site.", 403)
-        vid_row = query_one(conn, "SELECT * FROM videos WHERE id = ? AND site_id = ?", (video_id, site_id))
-        if vid_row and not can_access_video(conn, user, vid_row):
-            return error("You do not have access to this video.", 403)
     tracking, site_map, zones, problem = _tracking_bundle(video_id, site_id)
     if problem:
         return error(problem, 400)
@@ -915,206 +706,67 @@ def compare():
 
 
 @api.get("/hazards")
-@login_required
 def list_hazards():
-    user = get_current_user()
     site_id = request.args.get("site_id", type=int)
     video_id = request.args.get("video_id", type=int)
-    sql = """
-        SELECT h.*, u.full_name AS reporter_name, s.name AS site_name
-        FROM hazard_events h
-        LEFT JOIN users u ON u.id = h.reported_by
-        LEFT JOIN sites s ON s.id = h.site_id
-        WHERE 1 = 1
-    """
+    sql = "SELECT * FROM hazard_events WHERE 1 = 1"
     params = []
     if site_id:
-        sql += " AND h.site_id = ?"
+        sql += " AND site_id = ?"
         params.append(site_id)
     if video_id:
-        sql += " AND h.video_id = ?"
+        sql += " AND video_id = ?"
         params.append(video_id)
-    sql += " ORDER BY h.id DESC"
+    sql += " ORDER BY id DESC"
     with db() as conn:
-        rows = query_all(conn, sql, params)
-        hazards = [h for h in rows if can_access_hazard(conn, user, h)]
+        hazards = query_all(conn, sql, params)
     for hazard in hazards:
         try:
             hazard["details"] = json.loads(hazard["details"] or "{}")
         except json.JSONDecodeError:
             hazard["details"] = {}
-        if hazard.get("evidence_path"):
-            hazard["evidence_url"] = f"/api/hazards/{hazard['id']}/evidence"
     return jsonify({"hazards": hazards})
 
 
-@api.post("/hazards")
-@login_required
-def report_hazard():
-    user = get_current_user()
-    payload = request.get_json(silent=True) or {}
-    if request.form:
-        payload = {**payload, **request.form.to_dict()}
-    site_id = payload.get("site_id")
-    description = (payload.get("description") or "").strip()
-    if not site_id or not description:
-        return error("Site and hazard description are required.", 400)
-    site_id = int(site_id)
-    evidence = request.files.get("evidence") if request.files else None
-    evidence_path = None
-    if evidence and evidence.filename:
-        ext = Path(secure_filename(evidence.filename)).suffix.lower() or ".jpg"
-        if ext not in ALLOWED_IMAGE_EXTENSIONS:
-            return error("Hazard photo must be JPG, PNG, WEBP or BMP.", 400)
-        evidence_path = uploads_dir() / "evidence" / f"hazard-{uuid.uuid4().hex}{ext}"
-        evidence_path.parent.mkdir(parents=True, exist_ok=True)
-        evidence.save(evidence_path)
-
-    with db() as conn:
-        if not has_site_access(conn, user, site_id):
-            if evidence_path and evidence_path.exists():
-                evidence_path.unlink()
-            return error("You do not have access to this site.", 403)
-        cur = conn.execute(
-            """
-            INSERT INTO hazard_events (
-                site_id, inspection_id, reported_by, event_type, status, description, evidence_path, notes, details, created_at
-            ) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
-            """,
-            (
-                site_id,
-                int(payload["inspection_id"]) if payload.get("inspection_id") else None,
-                user["id"],
-                payload.get("event_type") or "field_hazard_report",
-                description,
-                str(evidence_path) if evidence_path else None,
-                (payload.get("notes") or "").strip(),
-                json.dumps({"reported_by_name": user.get("full_name") or user["name"], "role": user["role"]}),
-                utcnow(),
-            ),
-        )
-        created = query_one(conn, "SELECT * FROM hazard_events WHERE id = ?", (cur.lastrowid,))
-        log_audit(conn, user["id"], "hazard_reported", site_id=site_id, record_type="hazard", record_id=created["id"], details=description[:120])
-        log_activity(conn, "hazard_reported", f"{user.get('full_name') or user['name']} reported hazard: {description[:120]}", site_id=site_id, payload={"hazard_id": created["id"]})
-        notify_site_roles(
-            conn,
-            site_id,
-            ("safety_officer", "supervisor"),
-            "New hazard reported",
-            f"{user.get('full_name') or user['name']}: {description[:120]}",
-            exclude_user_id=user["id"],
-            link_path="/hazards",
-        )
-    if created.get("evidence_path"):
-        created["evidence_url"] = f"/api/hazards/{created['id']}/evidence"
-    return jsonify(created), 201
-
-
 @api.put("/hazards/<int:hazard_id>")
-@roles_required("admin", "supervisor", "safety_officer")
 def update_hazard(hazard_id: int):
-    user = get_current_user()
     payload = request.get_json(silent=True) or {}
-    if request.form:
-        payload = {**payload, **request.form.to_dict()}
     status = payload.get("status")
-    valid_statuses = {"open", "pending", "verified", "confirmed", "dismissed", "resolved"}
-    if status and status not in valid_statuses:
-        return error("Status must be open, pending, verified, confirmed, dismissed or resolved.", 400)
-    evidence = request.files.get("evidence") if request.files else None
-    evidence_path = None
-    if evidence and evidence.filename:
-        ext = Path(secure_filename(evidence.filename)).suffix.lower() or ".jpg"
-        if ext not in ALLOWED_IMAGE_EXTENSIONS:
-            return error("Hazard photo must be JPG, PNG, WEBP or BMP.", 400)
-        evidence_path = uploads_dir() / "evidence" / f"hazard-{uuid.uuid4().hex}{ext}"
-        evidence_path.parent.mkdir(parents=True, exist_ok=True)
-        evidence.save(evidence_path)
+    if status not in {"open", "confirmed", "dismissed"}:
+        return error("Status must be open, confirmed or dismissed.", 400)
     with db() as conn:
         hazard = query_one(conn, "SELECT * FROM hazard_events WHERE id = ?", (hazard_id,))
         if not hazard:
-            if evidence_path and evidence_path.exists():
-                evidence_path.unlink()
             return error("Event not found.", 404)
-        if not can_access_hazard(conn, user, hazard):
-            if evidence_path and evidence_path.exists():
-                evidence_path.unlink()
-            return error("You do not have permission for this hazard.", 403)
-        next_status = status or hazard["status"]
         conn.execute(
-            """
-            UPDATE hazard_events
-            SET status = ?, notes = ?, description = COALESCE(?, description),
-                evidence_path = COALESCE(?, evidence_path), verified_by = ?
-            WHERE id = ?
-            """,
-            (
-                next_status,
-                payload.get("notes", hazard["notes"]),
-                payload.get("description") if "description" in payload else None,
-                str(evidence_path) if evidence_path else None,
-                user["id"] if next_status in {"verified", "confirmed", "resolved"} else hazard.get("verified_by"),
-                hazard_id,
-            ),
+            "UPDATE hazard_events SET status = ?, notes = ? WHERE id = ?",
+            (status, payload.get("notes", hazard["notes"]), hazard_id),
         )
         updated = query_one(conn, "SELECT * FROM hazard_events WHERE id = ?", (hazard_id,))
-        log_audit(conn, user["id"], "hazard_reviewed", site_id=hazard.get("site_id"), record_type="hazard", record_id=hazard_id, details=f"status={next_status}")
         log_activity(
             conn,
             "hazard_reviewed",
-            f"Marked event {hazard_id} as {next_status}.",
+            f"Marked event {hazard_id} as {status}.",
             site_id=hazard["site_id"],
             video_id=hazard["video_id"],
             inspection_id=hazard["inspection_id"],
-            payload={"hazard_id": hazard_id, "status": next_status, "timestamp": hazard["timestamp"]},
+            payload={"hazard_id": hazard_id, "status": status, "timestamp": hazard["timestamp"]},
         )
-        if hazard.get("site_id") and next_status in {"verified", "confirmed"}:
-            notify_site_roles(
-                conn,
-                hazard["site_id"],
-                ("supervisor",),
-                "Hazard verified by Safety Officer",
-                f"Hazard #{hazard_id} marked {next_status}: {(updated.get('description') or updated.get('notes') or updated['event_type'])[:100]}",
-                exclude_user_id=user["id"],
-                link_path="/hazards",
-            )
     try:
         updated["details"] = json.loads(updated["details"] or "{}")
     except json.JSONDecodeError:
         updated["details"] = {}
-    if updated.get("evidence_path"):
-        updated["evidence_url"] = f"/api/hazards/{hazard_id}/evidence"
     return jsonify(updated)
 
 
-@api.get("/hazards/<int:hazard_id>/evidence")
-@login_required
-def hazard_evidence(hazard_id: int):
-    user = get_current_user()
-    with db() as conn:
-        hazard = query_one(conn, "SELECT * FROM hazard_events WHERE id = ?", (hazard_id,))
-        if not hazard or not hazard.get("evidence_path"):
-            return error("No evidence photo attached to this hazard.", 404)
-        if not can_access_hazard(conn, user, hazard):
-            return error("You do not have permission to view this hazard evidence.", 403)
-    return send_file(within(uploads_dir(), Path(hazard["evidence_path"])))
-
-
 @api.post("/sites/<int:site_id>/model")
-@roles_required("admin", "supervisor")
 def upload_model(site_id: int):
-    user = get_current_user()
     upload = request.files.get("file")
     if upload is None or not upload.filename:
         return error("Choose a GLB, GLTF or OBJ model.", 400)
     extension = Path(secure_filename(upload.filename)).suffix.lower()
     if extension not in ALLOWED_MODEL_EXTENSIONS:
         return error("Upload a .glb, .gltf or .obj model exported from OpenDroneMap or similar.", 400)
-    with db() as conn:
-        if not _site(conn, site_id):
-            return error("Site not found.", 404)
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
     stored = uploads_dir() / "models3d" / f"site-{site_id}{extension}"
     if stored.exists():
         stored.unlink()
@@ -1122,6 +774,8 @@ def upload_model(site_id: int):
     upload.save(stored)
     now = utcnow()
     with db() as conn:
+        if not _site(conn, site_id):
+            return error("Site not found.", 404)
         existing = query_one(conn, "SELECT id FROM site_maps WHERE site_id = ?", (site_id,))
         if existing:
             conn.execute(
@@ -1142,12 +796,8 @@ def upload_model(site_id: int):
 
 
 @api.get("/sites/<int:site_id>/model")
-@login_required
 def download_model(site_id: int):
-    user = get_current_user()
     with db() as conn:
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
         row = query_one(conn, "SELECT * FROM site_maps WHERE site_id = ?", (site_id,))
     if not row or not row.get("model_path"):
         return error("No 3D model has been uploaded for this site.", 404)
@@ -1156,12 +806,8 @@ def download_model(site_id: int):
 
 
 @api.delete("/sites/<int:site_id>/model")
-@roles_required("admin", "supervisor")
 def delete_model(site_id: int):
-    user = get_current_user()
     with db() as conn:
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
         row = query_one(conn, "SELECT * FROM site_maps WHERE site_id = ?", (site_id,))
         if not row or not row.get("model_path"):
             return error("No 3D model to remove.", 404)
@@ -1178,14 +824,10 @@ CHANGE_TYPES = {"new_obstruction", "moved_equipment", "blocked_entrance", "groun
 
 
 @api.get("/sites/<int:site_id>/surveys")
-@login_required
 def list_surveys(site_id: int):
-    user = get_current_user()
     with db() as conn:
         if not _site(conn, site_id):
             return error("Site not found.", 404)
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
         surveys = query_all(
             conn,
             """
@@ -1204,15 +846,11 @@ def list_surveys(site_id: int):
 
 
 @api.get("/surveys/<int:survey_id>/image")
-@login_required
 def survey_image(survey_id: int):
-    user = get_current_user()
     with db() as conn:
         survey = query_one(conn, "SELECT * FROM site_surveys WHERE id = ?", (survey_id,))
-        if not survey or not survey.get("image_path"):
-            return error("Survey image not found.", 404)
-        if not has_site_access(conn, user, survey["site_id"]):
-            return error("You do not have access to this survey.", 403)
+    if not survey or not survey.get("image_path"):
+        return error("Survey image not found.", 404)
     path = within(uploads_dir(), Path(survey["image_path"]))
     if not path.exists():
         return error("Survey image file is missing from disk.", 404)
@@ -1220,12 +858,8 @@ def survey_image(survey_id: int):
 
 
 @api.get("/sites/<int:site_id>/survey-changes")
-@login_required
 def list_survey_changes(site_id: int):
-    user = get_current_user()
     with db() as conn:
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
         changes = query_all(
             conn,
             """
@@ -1245,9 +879,7 @@ def list_survey_changes(site_id: int):
 
 
 @api.post("/sites/<int:site_id>/survey-changes")
-@roles_required("admin", "supervisor")
 def create_survey_change(site_id: int):
-    user = get_current_user()
     payload = request.get_json(silent=True) or {}
     older_id = payload.get("older_survey_id")
     newer_id = payload.get("newer_survey_id")
@@ -1263,8 +895,6 @@ def create_survey_change(site_id: int):
         return error("Click a location on the survey image to pin the change.", 400)
 
     with db() as conn:
-        if not has_site_access(conn, user, site_id):
-            return error("You do not have access to this site.", 403)
         older = query_one(conn, "SELECT * FROM site_surveys WHERE id = ? AND site_id = ?", (older_id, site_id))
         newer = query_one(conn, "SELECT * FROM site_surveys WHERE id = ? AND site_id = ?", (newer_id, site_id))
         if not older or not newer:
@@ -1377,11 +1007,10 @@ def _confirm_and_reopen(change_id: int, override_inspection_id=None, override_ro
             conn.execute(
                 """
                 INSERT INTO ground_checks (
-                    site_id, inspection_id, description, assignee, priority, due_date, status, notes, requires_physical, created_at
-                ) VALUES (?, ?, ?, '', 'high', '', 'pending', ?, 1, ?)
+                    inspection_id, description, assignee, priority, due_date, status, notes, requires_physical, created_at
+                ) VALUES (?, ?, '', 'high', '', 'pending', ?, 1, ?)
                 """,
                 (
-                    site_id,
                     insp["id"],
                     f"Re-verify affected route after confirmed site change: {change['title']}",
                     change.get("description") or f"Pinned on survey #{change['newer_survey_id']}",
@@ -1417,28 +1046,16 @@ def _confirm_and_reopen(change_id: int, override_inspection_id=None, override_ro
 
 
 @api.post("/survey-changes/<int:change_id>/confirm-reopen")
-@roles_required("admin", "supervisor")
 def confirm_reopen_change(change_id: int):
-    user = get_current_user()
-    with db() as conn:
-        change = query_one(conn, "SELECT * FROM survey_changes WHERE id = ?", (change_id,))
-        if not change:
-            return error("Survey change not found.", 404)
-        if not has_site_access(conn, user, change["site_id"]):
-            return error("You do not have access to this site.", 403)
     payload = request.get_json(silent=True) or {}
     return _confirm_and_reopen(change_id, payload.get("inspection_id"), payload.get("route_id"))
 
 
 @api.delete("/survey-changes/<int:change_id>")
-@roles_required("admin", "supervisor")
 def delete_survey_change(change_id: int):
-    user = get_current_user()
     with db() as conn:
         change = query_one(conn, "SELECT * FROM survey_changes WHERE id = ?", (change_id,))
         if not change:
             return error("Survey change not found.", 404)
-        if not has_site_access(conn, user, change["site_id"]):
-            return error("You do not have access to this site.", 403)
         conn.execute("DELETE FROM survey_changes WHERE id = ?", (change_id,))
     return jsonify({"deleted": change_id})

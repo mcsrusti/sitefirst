@@ -8,8 +8,7 @@ from flask import Response, jsonify, request
 
 from database import db, log_activity, query_all, query_one, utcnow
 from routes.util import api, error, latest_job, read_json
-from services.auth import can_access_inspection, can_access_video, get_current_user, has_site_access, roles_required, user_site_ids
-from services.report_generator import build_attendance_pdf, build_handover_pdf, build_inspection_pdf, rows_to_csv
+from services.report_generator import build_handover_pdf, build_inspection_pdf, rows_to_csv
 
 
 def _bundle(inspection_id: int) -> dict | None:
@@ -216,15 +215,7 @@ def _handover_payload(bundle: dict) -> dict:
 
 
 @api.get("/reports/inspections/<int:inspection_id>/pdf")
-@roles_required("admin", "supervisor", "safety_officer", "project_manager")
 def inspection_pdf(inspection_id: int):
-    user = get_current_user()
-    with db() as conn:
-        insp = query_one(conn, "SELECT * FROM inspections WHERE id = ?", (inspection_id,))
-        if not insp:
-            return error("Inspection not found.", 404)
-        if not can_access_inspection(conn, user, insp):
-            return error("You do not have access to this inspection.", 403)
     bundle = _bundle(inspection_id)
     if not bundle:
         return error("Inspection not found.", 404)
@@ -238,16 +229,12 @@ def inspection_pdf(inspection_id: int):
 
 
 @api.get("/reports/videos/<int:video_id>/detections.csv")
-@roles_required("admin", "supervisor", "safety_officer", "project_manager")
 def detections_csv(video_id: int):
-    user = get_current_user()
     job_id = request.args.get("job_id", type=int)
     with db() as conn:
         video = query_one(conn, "SELECT * FROM videos WHERE id = ?", (video_id,))
         if not video:
             return error("Video not found.", 404)
-        if not can_access_video(conn, user, video):
-            return error("You do not have access to this video.", 403)
         if not job_id:
             job = latest_job(video)
             job_id = job["id"] if job else None
@@ -273,15 +260,11 @@ def detections_csv(video_id: int):
 
 
 @api.get("/reports/videos/<int:video_id>/tracks.csv")
-@roles_required("admin", "supervisor", "safety_officer", "project_manager")
 def tracks_csv(video_id: int):
-    user = get_current_user()
     with db() as conn:
         video = query_one(conn, "SELECT * FROM videos WHERE id = ?", (video_id,))
         if not video:
             return error("Video not found.", 404)
-        if not can_access_video(conn, user, video):
-            return error("You do not have access to this video.", 403)
         job = latest_job(video)
         if not job:
             return error("No analysis job is available to export.", 404)
@@ -307,15 +290,7 @@ def tracks_csv(video_id: int):
 
 
 @api.get("/reports/inspections/<int:inspection_id>")
-@roles_required("admin", "supervisor", "safety_officer", "project_manager")
 def inspection_summary(inspection_id: int):
-    user = get_current_user()
-    with db() as conn:
-        insp = query_one(conn, "SELECT * FROM inspections WHERE id = ?", (inspection_id,))
-        if not insp:
-            return error("Inspection not found.", 404)
-        if not can_access_inspection(conn, user, insp):
-            return error("You do not have access to this inspection.", 403)
     bundle = _bundle(inspection_id)
     if not bundle:
         return error("Inspection not found.", 404)
@@ -324,15 +299,7 @@ def inspection_summary(inspection_id: int):
 
 
 @api.get("/reports/inspections/<int:inspection_id>/handover")
-@roles_required("admin", "supervisor", "safety_officer", "project_manager")
 def inspection_handover(inspection_id: int):
-    user = get_current_user()
-    with db() as conn:
-        insp = query_one(conn, "SELECT * FROM inspections WHERE id = ?", (inspection_id,))
-        if not insp:
-            return error("Inspection not found.", 404)
-        if not can_access_inspection(conn, user, insp):
-            return error("You do not have access to this inspection.", 403)
     bundle = _bundle(inspection_id)
     if not bundle:
         return error("Inspection not found.", 404)
@@ -340,15 +307,7 @@ def inspection_handover(inspection_id: int):
 
 
 @api.get("/reports/inspections/<int:inspection_id>/handover.pdf")
-@roles_required("admin", "supervisor", "safety_officer", "project_manager")
 def inspection_handover_pdf(inspection_id: int):
-    user = get_current_user()
-    with db() as conn:
-        insp = query_one(conn, "SELECT * FROM inspections WHERE id = ?", (inspection_id,))
-        if not insp:
-            return error("Inspection not found.", 404)
-        if not can_access_inspection(conn, user, insp):
-            return error("You do not have access to this inspection.", 403)
     bundle = _bundle(inspection_id)
     if not bundle:
         return error("Inspection not found.", 404)
@@ -362,15 +321,7 @@ def inspection_handover_pdf(inspection_id: int):
 
 
 @api.get("/reports/inspections/<int:inspection_id>/export.json")
-@roles_required("admin", "supervisor", "safety_officer", "project_manager")
 def inspection_export_json(inspection_id: int):
-    user = get_current_user()
-    with db() as conn:
-        insp = query_one(conn, "SELECT * FROM inspections WHERE id = ?", (inspection_id,))
-        if not insp:
-            return error("Inspection not found.", 404)
-        if not can_access_inspection(conn, user, insp):
-            return error("You do not have access to this inspection.", 403)
     bundle = _bundle(inspection_id)
     if not bundle:
         return error("Inspection not found.", 404)
@@ -380,80 +331,4 @@ def inspection_export_json(inspection_id: int):
         json.dumps(bundle, indent=2),
         mimetype="application/json",
         headers={"Content-Disposition": f'attachment; filename="sitefirst-inspection-{inspection_id}-export.json"'},
-    )
-
-
-def _attendance_rows(user: dict, site_id: int | None, date_str: str, status_filter: str):
-    from routes.qr import _calc_duration_minutes
-
-    with db() as conn:
-        allowed = user_site_ids(conn, user)
-        if site_id:
-            if site_id not in allowed:
-                return None, "You do not have access to this site."
-            target = [site_id]
-        else:
-            target = allowed
-        if not target:
-            return [], None
-        placeholders = ",".join("?" * len(target))
-        sql = f"""
-            SELECT l.*, u.full_name AS worker_name, u.worker_code, s.name AS site_name
-            FROM site_entry_logs l
-            JOIN users u ON u.id = l.worker_id
-            JOIN sites s ON s.id = l.site_id
-            WHERE l.site_id IN ({placeholders})
-        """
-        params: list = list(target)
-        if date_str:
-            sql += " AND substr(COALESCE(l.entry_time, l.created_at), 1, 10) = ?"
-            params.append(date_str)
-        if status_filter:
-            sql += " AND l.entry_status = ?"
-            params.append(status_filter)
-        sql += " ORDER BY l.id DESC LIMIT 500"
-        rows = query_all(conn, sql, params)
-    for row in rows:
-        row["entry_date"] = (row.get("entry_time") or row.get("created_at") or "")[:10]
-        row["duration_minutes"] = _calc_duration_minutes(row.get("entry_time"), row.get("exit_time"))
-    return rows, None
-
-
-@api.get("/reports/attendance/csv")
-@roles_required("admin", "supervisor", "project_manager", "safety_officer")
-def attendance_csv():
-    user = get_current_user()
-    site_id = request.args.get("site_id", type=int)
-    date_str = (request.args.get("date") or "").strip()
-    status_filter = (request.args.get("status") or "").strip().lower()
-    rows, problem = _attendance_rows(user, site_id, date_str, status_filter)
-    if problem:
-        return error(problem, 403)
-    payload = rows_to_csv(
-        ["worker_name", "worker_code", "site_name", "entry_date", "entry_time", "exit_time", "duration_minutes", "entry_status", "verification_status"],
-        rows,
-    )
-    return Response(
-        payload,
-        mimetype="text/csv",
-        headers={"Content-Disposition": 'attachment; filename="sitefirst-attendance.csv"'},
-    )
-
-
-@api.get("/reports/attendance/pdf")
-@roles_required("admin", "supervisor", "project_manager", "safety_officer")
-def attendance_pdf():
-    user = get_current_user()
-    site_id = request.args.get("site_id", type=int)
-    date_str = (request.args.get("date") or "").strip()
-    status_filter = (request.args.get("status") or "").strip().lower()
-    rows, problem = _attendance_rows(user, site_id, date_str, status_filter)
-    if problem:
-        return error(problem, 403)
-    subtitle = f"Site attendance report{f' for {date_str}' if date_str else ''} ({len(rows)} record(s))"
-    payload = build_attendance_pdf(rows, "Site Attendance Report", subtitle, utcnow())
-    return Response(
-        payload,
-        mimetype="application/pdf",
-        headers={"Content-Disposition": 'attachment; filename="sitefirst-attendance.pdf"'},
     )

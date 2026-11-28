@@ -17,7 +17,7 @@ async function parse(response) {
 }
 
 export async function api(path, options = {}) {
-  const response = await fetch(path, { credentials: "include", ...options });
+  const response = await fetch(path, options);
   return parse(response);
 }
 
@@ -33,7 +33,6 @@ export function apiUpload(path, formData, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", path);
-    xhr.withCredentials = true;
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && onProgress) {
         onProgress(Math.round((event.loaded / event.total) * 100));
@@ -62,7 +61,7 @@ export function apiUpload(path, formData, onProgress) {
 }
 
 export async function downloadBlob(path, fallbackName) {
-  const response = await fetch(path, { credentials: "include" });
+  const response = await fetch(path);
   if (!response.ok) {
     let message = `Download failed (${response.status})`;
     try {

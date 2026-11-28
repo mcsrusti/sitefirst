@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import timedelta
 
 from flask import Flask, jsonify
 from flask_cors import CORS
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from config import MAX_UPLOAD_BYTES, ensure_dirs, secret_key
+from config import MAX_UPLOAD_BYTES, ensure_dirs
 from database import init_db
 
 
@@ -18,21 +17,13 @@ def create_app() -> Flask:
     ensure_dirs()
     init_db()
     app = Flask(__name__)
-    app.secret_key = secret_key()
     app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
-    app.config["SESSION_COOKIE_HTTPONLY"] = True
-    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-    app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=7)
-    CORS(app, resources={r"/api/*": {"origins": "*"}}, supports_credentials=True)
+    CORS(app, resources={r"/api/*": {"origins": "*"}})
 
     from routes.util import api
-    import routes.admin  # noqa: F401
-    import routes.auth  # noqa: F401
     import routes.catalog  # noqa: F401
     import routes.inspections  # noqa: F401
     import routes.meta  # noqa: F401
-    import routes.notifications  # noqa: F401
-    import routes.qr  # noqa: F401
     import routes.reports  # noqa: F401
     import routes.videos  # noqa: F401
 

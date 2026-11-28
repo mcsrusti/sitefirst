@@ -94,92 +94,6 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "verified_at" not in act_cols:
         conn.execute("ALTER TABLE corrective_actions ADD COLUMN verified_at TEXT")
 
-    user_cols = cols("users")
-    if "full_name" not in user_cols:
-        conn.execute("ALTER TABLE users ADD COLUMN full_name TEXT NOT NULL DEFAULT ''")
-    if "phone" not in user_cols:
-        conn.execute("ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
-    if "password_hash" not in user_cols:
-        conn.execute("ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''")
-    if "account_status" not in user_cols:
-        conn.execute("ALTER TABLE users ADD COLUMN account_status TEXT NOT NULL DEFAULT 'active'")
-    if "worker_code" not in user_cols:
-        conn.execute("ALTER TABLE users ADD COLUMN worker_code TEXT NOT NULL DEFAULT ''")
-    if "updated_at" not in user_cols:
-        conn.execute("ALTER TABLE users ADD COLUMN updated_at TEXT")
-    conn.execute("UPDATE users SET full_name = name WHERE full_name = '' AND name != ''")
-    conn.execute("UPDATE users SET worker_code = printf('SF-%04d', id) WHERE worker_code = ''")
-    conn.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(LOWER(email)) WHERE email IS NOT NULL AND email != ''"
-    )
-
-    site_cols = cols("sites")
-    if "created_by" not in site_cols:
-        conn.execute("ALTER TABLE sites ADD COLUMN created_by INTEGER")
-    if "entry_status" not in site_cols:
-        conn.execute("ALTER TABLE sites ADD COLUMN entry_status TEXT NOT NULL DEFAULT 'open'")
-    if "restriction_reason" not in site_cols:
-        conn.execute("ALTER TABLE sites ADD COLUMN restriction_reason TEXT NOT NULL DEFAULT ''")
-    if "safety_announcements" not in site_cols:
-        conn.execute("ALTER TABLE sites ADD COLUMN safety_announcements TEXT NOT NULL DEFAULT ''")
-    if "allow_supervisor_override" not in site_cols:
-        conn.execute("ALTER TABLE sites ADD COLUMN allow_supervisor_override INTEGER NOT NULL DEFAULT 1")
-
-    if "uploaded_by" not in video_cols:
-        conn.execute("ALTER TABLE videos ADD COLUMN uploaded_by INTEGER")
-    if "shared_with_team" not in video_cols:
-        conn.execute("ALTER TABLE videos ADD COLUMN shared_with_team INTEGER NOT NULL DEFAULT 0")
-
-    insp_cols = cols("inspections")
-    if "supervisor_id" not in insp_cols:
-        conn.execute("ALTER TABLE inspections ADD COLUMN supervisor_id INTEGER")
-    if "created_by" not in insp_cols:
-        conn.execute("ALTER TABLE inspections ADD COLUMN created_by INTEGER")
-    if "shared_with_team" not in insp_cols:
-        conn.execute("ALTER TABLE inspections ADD COLUMN shared_with_team INTEGER NOT NULL DEFAULT 0")
-
-    if "created_by" not in route_cols:
-        conn.execute("ALTER TABLE routes ADD COLUMN created_by INTEGER")
-    if "approval_status" not in route_cols:
-        conn.execute("ALTER TABLE routes ADD COLUMN approval_status TEXT NOT NULL DEFAULT 'pending'")
-    if "approved_by" not in route_cols:
-        conn.execute("ALTER TABLE routes ADD COLUMN approved_by INTEGER")
-    if "approved_at" not in route_cols:
-        conn.execute("ALTER TABLE routes ADD COLUMN approved_at TEXT")
-    if "safety_recommendation" not in route_cols:
-        conn.execute("ALTER TABLE routes ADD COLUMN safety_recommendation TEXT NOT NULL DEFAULT ''")
-
-    haz_cols = cols("hazard_events")
-    if "reported_by" not in haz_cols:
-        conn.execute("ALTER TABLE hazard_events ADD COLUMN reported_by INTEGER")
-    if "assigned_to" not in haz_cols:
-        conn.execute("ALTER TABLE hazard_events ADD COLUMN assigned_to INTEGER")
-    if "verified_by" not in haz_cols:
-        conn.execute("ALTER TABLE hazard_events ADD COLUMN verified_by INTEGER")
-    if "description" not in haz_cols:
-        conn.execute("ALTER TABLE hazard_events ADD COLUMN description TEXT NOT NULL DEFAULT ''")
-    if "evidence_path" not in haz_cols:
-        conn.execute("ALTER TABLE hazard_events ADD COLUMN evidence_path TEXT")
-
-    chk_cols = cols("ground_checks")
-    if "site_id" not in chk_cols:
-        conn.execute("ALTER TABLE ground_checks ADD COLUMN site_id INTEGER")
-    if "assigned_to" not in chk_cols:
-        conn.execute("ALTER TABLE ground_checks ADD COLUMN assigned_to INTEGER")
-    if "assigned_by" not in chk_cols:
-        conn.execute("ALTER TABLE ground_checks ADD COLUMN assigned_by INTEGER")
-    if "completed_by" not in chk_cols:
-        conn.execute("ALTER TABLE ground_checks ADD COLUMN completed_by INTEGER")
-    if "completed_at" not in chk_cols:
-        conn.execute("ALTER TABLE ground_checks ADD COLUMN completed_at TEXT")
-    conn.execute(
-        """
-        UPDATE ground_checks
-        SET site_id = (SELECT site_id FROM inspections WHERE inspections.id = ground_checks.inspection_id)
-        WHERE site_id IS NULL
-        """
-    )
-
     # Backfill initial survey record for any pre-existing site map without a survey entry
     maps = conn.execute("SELECT * FROM site_maps WHERE image_path IS NOT NULL AND current_survey_id IS NULL").fetchall()
     for m in maps:
@@ -209,30 +123,17 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
 
 def _seed(conn: sqlite3.Connection) -> None:
-    import os
-    from werkzeug.security import generate_password_hash
-
     now = utcnow()
-    admin_email = (os.environ.get("SITEFIRST_ADMIN_EMAIL") or "").strip().lower()
-    admin_pass = os.environ.get("SITEFIRST_ADMIN_PASSWORD") or ""
-    if admin_email and admin_pass:
-        existing_admin = conn.execute(
-            "SELECT id FROM users WHERE role = 'admin' AND password_hash != '' LIMIT 1"
-        ).fetchone()
-        if existing_admin is None:
-            cur = conn.execute(
-                """
-                INSERT INTO users (name, full_name, email, phone, password_hash, role, account_status, created_at)
-                VALUES (?, ?, ?, '', ?, 'admin', 'active', ?)
-                """,
-                ("System Admin", "System Admin", admin_email, generate_password_hash(admin_pass), now),
-            )
-            conn.execute("UPDATE users SET worker_code = printf('SF-%04d', id) WHERE id = ?", (cur.lastrowid,))
-
+    user = conn.execute("SELECT id FROM users LIMIT 1").fetchone()
+    if user is None:
+        conn.execute(
+            "INSERT INTO users (name, email, role, created_at) VALUES (?, ?, ?, ?)",
+            ("Site Supervisor", "supervisor@sitefirst.local", "supervisor", now),
+        )
     site = conn.execute("SELECT id FROM sites LIMIT 1").fetchone()
     if site is None:
         conn.execute(
-            "INSERT INTO sites (name, location, description, entry_status, created_at) VALUES (?, ?, ?, 'open', ?)",
+            "INSERT INTO sites (name, location, description, created_at) VALUES (?, ?, ?, ?)",
             (
                 "Primary Site",
                 "",
