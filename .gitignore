@@ -1,0 +1,22 @@
+# Byte-compiled / virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local application data
+backend/data/
+backend/uploads/
+backend/processed/
+backend/models/*.pt
+backend/yolov8n.pt
+yolov8n.pt
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.log

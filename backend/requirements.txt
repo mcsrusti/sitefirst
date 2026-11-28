@@ -1,0 +1,11 @@
+flask==3.1.0
+flask-cors==5.0.0
+opencv-python==4.10.0.84
+numpy==1.26.4
+ultralytics==8.3.40
+lapx==0.5.11
+reportlab==4.2.5
+pillow==11.0.0
+imageio-ffmpeg==0.5.1
+qrcode==8.0
+pytest==8.3.4
