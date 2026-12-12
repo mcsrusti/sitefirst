@@ -441,8 +441,143 @@ def reconstruct_from_images(
         },
     }
     stages_path.write_text(json.dumps(stages), encoding="utf-8")
+
+    # Also build an orthomosaic preview if possible
+    ortho_path = out_dir / "orthomosaic.jpg"
+    ortho_info = None
+    try:
+        ortho_info = build_orthomosaic(image_paths[:8], ortho_path)
+    except Exception:
+        # Fallback to primary reference view if views have pure forward motion unsuitable for planar mosaic
+        cv2.imwrite(str(ortho_path), ref_img)
+        ortho_info = {
+            "path": str(ortho_path),
+            "width": int(ref_img.shape[1]),
+            "height": int(ref_img.shape[0]),
+            "views_stitched": 1,
+            "method": "reference_nadir",
+        }
+    stages["orthomosaic"] = {
+        "url": f"/api/sites/{site_id}/orthomosaic/image",
+        "width": ortho_info["width"],
+        "height": ortho_info["height"],
+        "views_stitched": ortho_info["views_stitched"],
+        "method": ortho_info["method"],
+    }
+    stages_path.write_text(json.dumps(stages), encoding="utf-8")
     return {
         "obj_path": str(obj_path),
         "stages_path": str(stages_path),
         "stages": stages,
+    }
+
+
+def _stitch_via_homography(images_bgr: list[np.ndarray]) -> np.ndarray | None:
+    """Fallback planar orthomosaic stitcher using SIFT + RANSAC homographies."""
+    if len(images_bgr) < 2:
+        return images_bgr[0] if images_bgr else None
+    sift = cv2.SIFT_create(nfeatures=1200)
+    matcher = cv2.BFMatcher(cv2.NORM_L2)
+    ref_idx = len(images_bgr) // 2
+    H_to_ref: dict[int, np.ndarray] = {ref_idx: np.eye(3, dtype=np.float64)}
+
+    def pair_homography(src_img: np.ndarray, dst_img: np.ndarray) -> np.ndarray | None:
+        g1 = cv2.cvtColor(src_img, cv2.COLOR_BGR2GRAY)
+        g2 = cv2.cvtColor(dst_img, cv2.COLOR_BGR2GRAY)
+        kp1, des1 = sift.detectAndCompute(g1, None)
+        kp2, des2 = sift.detectAndCompute(g2, None)
+        if des1 is None or des2 is None or len(kp1) < 10 or len(kp2) < 10:
+            return None
+        matches = matcher.knnMatch(des1, des2, k=2)
+        good = [m[0] for m in matches if len(m) == 2 and m[0].distance < 0.78 * m[1].distance]
+        if len(good) < 8:
+            return None
+        p1 = np.float32([kp1[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
+        p2 = np.float32([kp2[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+        H, _ = cv2.findHomography(p1, p2, cv2.RANSAC, 5.0)
+        return H
+
+    for i in range(ref_idx - 1, -1, -1):
+        H = pair_homography(images_bgr[i], images_bgr[i + 1])
+        if H is not None:
+            H_to_ref[i] = H_to_ref[i + 1] @ H
+    for i in range(ref_idx + 1, len(images_bgr)):
+        H = pair_homography(images_bgr[i], images_bgr[i - 1])
+        if H is not None:
+            H_to_ref[i] = H_to_ref[i - 1] @ H
+
+    if len(H_to_ref) < 2:
+        return None
+
+    corners_all = []
+    for idx, H in H_to_ref.items():
+        h, w = images_bgr[idx].shape[:2]
+        c = np.float32([[0, 0], [w, 0], [w, h], [0, h]]).reshape(-1, 1, 2)
+        warped_c = cv2.perspectiveTransform(c, H).reshape(-1, 2)
+        corners_all.append(warped_c)
+    all_pts = np.vstack(corners_all)
+    min_x, min_y = np.floor(all_pts.min(axis=0)).astype(int)
+    max_x, max_y = np.ceil(all_pts.max(axis=0)).astype(int)
+
+    # Guard against wildly distorted homographies
+    ref_h, ref_w = images_bgr[ref_idx].shape[:2]
+    out_w = max(1, min(int(max_x - min_x), ref_w * 4))
+    out_h = max(1, min(int(max_y - min_y), ref_h * 4))
+    if out_w > ref_w * 3.8 or out_h > ref_h * 3.8:
+        return None
+
+    T = np.array([[1.0, 0.0, float(-min_x)], [0.0, 1.0, float(-min_y)], [0.0, 0.0, 1.0]], dtype=np.float64)
+    canvas = np.zeros((out_h, out_w, 3), dtype=np.uint8)
+    for idx, H in H_to_ref.items():
+        warped = cv2.warpPerspective(images_bgr[idx], T @ H, (out_w, out_h))
+        mask = np.any(warped > 0, axis=2)
+        empty = ~np.any(canvas > 0, axis=2)
+        canvas[mask & empty] = warped[mask & empty]
+        overlap = mask & (~empty)
+        if np.any(overlap):
+            canvas[overlap] = ((canvas[overlap].astype(np.float32) + warped[overlap].astype(np.float32)) * 0.5).astype(np.uint8)
+    return canvas
+
+
+def build_orthomosaic(image_paths: list[Path], out_path: Path) -> dict:
+    """Stitch overlapping drone photos or keyframes into a top-down orthomosaic JPEG."""
+    if len(image_paths) < 2:
+        raise ValueError("Provide at least 2 overlapping photos (or a drone video) to stitch an orthomosaic.")
+
+    imgs: list[np.ndarray] = []
+    for path in image_paths[:10]:
+        img = cv2.imread(str(path))
+        if img is not None:
+            imgs.append(_resize_max(img, 800))
+    if len(imgs) < 2:
+        raise ValueError("Could not load at least 2 valid images for orthomosaic stitching.")
+
+    mosaic = None
+    method = "opencv_stitcher_scans"
+    try:
+        stitcher = cv2.Stitcher_create(cv2.Stitcher_SCANS)
+        status, pano = stitcher.stitch(imgs)
+        if status == cv2.Stitcher_OK and pano is not None and pano.size > 0:
+            mosaic = pano
+    except Exception:
+        mosaic = None
+
+    if mosaic is None:
+        method = "sift_planar_homography"
+        mosaic = _stitch_via_homography(imgs)
+
+    if mosaic is None:
+        raise ValueError(
+            "Could not stitch these views into an orthomosaic (insufficient planar overlap). "
+            "Upload overlapping top-down aerial photos or an orthophoto exported from OpenDroneMap."
+        )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_path), mosaic)
+    return {
+        "path": str(out_path),
+        "width": int(mosaic.shape[1]),
+        "height": int(mosaic.shape[0]),
+        "views_stitched": len(imgs),
+        "method": method,
     }

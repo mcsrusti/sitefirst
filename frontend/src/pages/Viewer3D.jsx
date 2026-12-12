@@ -236,10 +236,14 @@ export default function Viewer3D() {
             if (child.isMesh && child.geometry?.attributes?.position) {
               child.updateWorldMatrix(true, false);
               const posAttr = child.geometry.attributes.position;
+              const colAttr = child.geometry.attributes.color;
               const v = new THREE.Vector3();
               for (let i = 0; i < posAttr.count; i += stride) {
                 v.fromBufferAttribute(posAttr, i).applyMatrix4(child.matrixWorld);
-                sampled.push([v.x, v.y, v.z, 42, 171, 139]);
+                const r = colAttr ? Math.round(colAttr.getX(i) * 255) : 42;
+                const g = colAttr ? Math.round(colAttr.getY(i) * 255) : 171;
+                const b = colAttr ? Math.round(colAttr.getZ(i) * 255) : 139;
+                sampled.push([v.x, v.y, v.z, r, g, b]);
               }
             }
           });
