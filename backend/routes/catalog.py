@@ -20,7 +20,7 @@ from database import db, log_activity, query_all, query_one, utcnow
 from routes.util import api, error, latest_job, load_zones, map_transform, normalize_points, read_json, within
 from services.media import extract_frame_jpeg
 from services.geometry import point_in_polygon, point_to_polyline_distance
-from services.reconstruction import extract_video_keyframes, reconstruct_from_images
+from services.reconstruction import build_orthomosaic, extract_video_keyframes, reconstruct_from_images
 from services.route_analyzer import build_ai_survey, compare_routes, compute_homography, evaluate_zones, identity
 
 
@@ -1008,7 +1008,306 @@ def reconstruct_site_model(site_id: int):
             site_id=site_id,
             payload={"source": source_label, "steps": steps},
         )
+    ortho_src = recon_dir / "orthomosaic.jpg"
+    if ortho_src.exists() and built["stages"].get("orthomosaic"):
+        ortho_dir = uploads_dir() / "models3d" / f"site-{site_id}-ortho"
+        ortho_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ortho_src, ortho_dir / "orthomosaic.jpg")
+        ortho_meta = {
+            **built["stages"]["orthomosaic"],
+            "source_name": source_label,
+            "source_kind": "photogrammetry",
+            "created_at": now,
+            "url": f"/api/sites/{site_id}/orthomosaic/image?v={''.join(ch for ch in now if ch.isalnum())}",
+        }
+        (ortho_dir / "orthomosaic.json").write_text(json.dumps(ortho_meta), encoding="utf-8")
     return jsonify({"map": _public_map(row), "reconstruction": built["stages"]}), 201
+
+
+def _ortho_dir(site_id: int) -> Path:
+    return uploads_dir() / "models3d" / f"site-{site_id}-ortho"
+
+
+def _save_orthomosaic_image(upload, dest_jpg: Path) -> tuple[int, int]:
+    tmp_path = dest_jpg.parent / f"raw-{uuid.uuid4().hex}{Path(secure_filename(upload.filename)).suffix.lower() or '.img'}"
+    dest_jpg.parent.mkdir(parents=True, exist_ok=True)
+    upload.save(tmp_path)
+    try:
+        with Image.open(tmp_path) as img:
+            rgb = img.convert("RGB")
+            w, h = rgb.size
+            rgb.save(dest_jpg, format="JPEG", quality=92)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
+    return w, h
+
+
+@api.get("/sites/<int:site_id>/orthomosaic")
+def get_orthomosaic(site_id: int):
+    meta_path = _ortho_dir(site_id) / "orthomosaic.json"
+    img_path = _ortho_dir(site_id) / "orthomosaic.jpg"
+    if not meta_path.exists() or not img_path.exists():
+        return jsonify({"orthomosaic": None})
+    return jsonify({"orthomosaic": json.loads(meta_path.read_text(encoding="utf-8"))})
+
+
+@api.get("/sites/<int:site_id>/orthomosaic/image")
+def get_orthomosaic_image(site_id: int):
+    img_path = _ortho_dir(site_id) / "orthomosaic.jpg"
+    if not img_path.exists():
+        recon_img = uploads_dir() / "models3d" / f"site-{site_id}-recon" / "orthomosaic.jpg"
+        if recon_img.exists():
+            return send_file(within(uploads_dir(), recon_img), mimetype="image/jpeg")
+        return error("No orthomosaic has been generated or uploaded for this site.", 404)
+    return send_file(within(uploads_dir(), img_path), mimetype="image/jpeg")
+
+
+@api.post("/sites/<int:site_id>/orthomosaic")
+def create_or_upload_orthomosaic(site_id: int):
+    import shutil
+
+    with db() as conn:
+        if not _site(conn, site_id):
+            return error("Site not found.", 404)
+
+    ortho_dir = _ortho_dir(site_id)
+    ortho_dir.mkdir(parents=True, exist_ok=True)
+    ortho_jpg = ortho_dir / "orthomosaic.jpg"
+    now = utcnow()
+    ver = "".join(ch for ch in now if ch.isalnum()) or "1"
+
+    single_file = request.files.get("file")
+    multi_files = [f for f in request.files.getlist("files") if f and f.filename]
+
+    if single_file and single_file.filename:
+        ext = Path(secure_filename(single_file.filename)).suffix.lower()
+        if ext not in (ALLOWED_IMAGE_EXTENSIONS | {".tif", ".tiff"}):
+            return error("Orthomosaic must be PNG, JPG, WEBP, BMP, or GeoTIFF (.tif/.tiff).", 400)
+        try:
+            w, h = _save_orthomosaic_image(single_file, ortho_jpg)
+        except Exception as exc:
+            return error(f"Could not read orthomosaic image: {exc}", 400)
+        meta = {
+            "url": f"/api/sites/{site_id}/orthomosaic/image?v={ver}",
+            "width": w,
+            "height": h,
+            "views_stitched": 1,
+            "method": "uploaded_orthomosaic",
+            "source_kind": "opendronemap" if "odm" in single_file.filename.lower() or ext in {".tif", ".tiff"} else "upload",
+            "source_name": single_file.filename,
+            "created_at": now,
+        }
+    else:
+        work_dir = ortho_dir / "inputs"
+        if work_dir.exists():
+            shutil.rmtree(work_dir, ignore_errors=True)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        image_paths: list[Path] = []
+        source_name = ""
+        if multi_files:
+            for idx, up in enumerate(multi_files):
+                ext = Path(secure_filename(up.filename)).suffix.lower() or ".jpg"
+                if ext not in ALLOWED_IMAGE_EXTENSIONS:
+                    return error("Stitching photos must be JPG, PNG, WEBP or BMP.", 400)
+                target = work_dir / f"ortho_{idx:02d}{ext}"
+                up.save(target)
+                image_paths.append(target)
+            source_name = f"{len(image_paths)} stitched drone photos"
+        else:
+            payload = request.get_json(silent=True) or request.form.to_dict() or {}
+            video_id = payload.get("video_id")
+            if not video_id:
+                return error("Upload an orthomosaic file, 2+ overlapping photos, or select a drone video.", 400)
+            with db() as conn:
+                video = query_one(conn, "SELECT * FROM videos WHERE id = ? AND site_id = ?", (int(video_id), site_id))
+            if not video:
+                return error("Selected video does not belong to this site.", 404)
+            try:
+                image_paths = extract_video_keyframes(Path(video["path"]), work_dir, num_frames=int(payload.get("num_frames") or 5))
+            except ValueError as exc:
+                return error(str(exc), 400)
+            source_name = f"Stitched from video: {video['original_name']}"
+
+        try:
+            built = build_orthomosaic(image_paths, ortho_jpg)
+        except ValueError as exc:
+            return error(str(exc), 400)
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+        meta = {
+            "url": f"/api/sites/{site_id}/orthomosaic/image?v={ver}",
+            "width": built["width"],
+            "height": built["height"],
+            "views_stitched": built["views_stitched"],
+            "method": built["method"],
+            "source_kind": "stitched",
+            "source_name": source_name,
+            "created_at": now,
+        }
+
+    (ortho_dir / "orthomosaic.json").write_text(json.dumps(meta), encoding="utf-8")
+    with db() as conn:
+        log_activity(
+            conn,
+            "orthomosaic_saved",
+            f"Saved orthomosaic ({meta['width']}x{meta['height']}, {meta['source_name']}).",
+            site_id=site_id,
+            payload=meta,
+        )
+    return jsonify({"orthomosaic": meta}), 201
+
+
+@api.post("/sites/<int:site_id>/orthomosaic/apply-to-map")
+def apply_orthomosaic_to_map(site_id: int):
+    import shutil
+
+    ortho_jpg = _ortho_dir(site_id) / "orthomosaic.jpg"
+    meta_path = _ortho_dir(site_id) / "orthomosaic.json"
+    if not ortho_jpg.exists():
+        return error("Generate or upload an orthomosaic first.", 404)
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    stored = uploads_dir() / "maps" / f"site-{site_id}-ortho-{uuid.uuid4().hex[:10]}.jpg"
+    stored.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ortho_jpg, stored)
+    with Image.open(stored) as image:
+        width, height = image.size
+    now = utcnow()
+    with db() as conn:
+        if not _site(conn, site_id):
+            return error("Site not found.", 404)
+        next_ver = conn.execute(
+            "SELECT COALESCE(MAX(version_num), 0) + 1 FROM site_surveys WHERE site_id = ?", (site_id,)
+        ).fetchone()[0]
+        label = f"Orthomosaic v{next_ver}"
+        survey_cur = conn.execute(
+            """
+            INSERT INTO site_surveys (
+                site_id, version_num, label, source_type, source_name, capture_date,
+                image_path, width, height, coordinate_mode, notes, created_at
+            ) VALUES (?, ?, ?, 'orthomosaic', ?, '', ?, ?, ?, 'aerial_pixels', ?, ?)
+            """,
+            (
+                site_id,
+                next_ver,
+                label,
+                meta.get("source_name") or "Orthomosaic",
+                str(stored),
+                width,
+                height,
+                f"Applied from 3D Visualization orthomosaic ({meta.get('method', 'orthomosaic')})",
+                now,
+            ),
+        )
+        survey_id = survey_cur.lastrowid
+        existing = query_one(conn, "SELECT id FROM site_maps WHERE site_id = ?", (site_id,))
+        if existing:
+            conn.execute(
+                """
+                UPDATE site_maps
+                SET image_path = ?, width = ?, height = ?, coordinate_mode = 'aerial_pixels',
+                    homography = NULL, calibration_points = NULL, source_video_id = NULL,
+                    current_survey_id = ?, version_num = ?, updated_at = ?
+                WHERE site_id = ?
+                """,
+                (str(stored), width, height, survey_id, next_ver, now, site_id),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO site_maps (
+                    site_id, image_path, width, height, coordinate_mode,
+                    current_survey_id, version_num, updated_at
+                ) VALUES (?, ?, ?, ?, 'aerial_pixels', ?, ?, ?)
+                """,
+                (site_id, str(stored), width, height, survey_id, next_ver, now),
+            )
+        row = query_one(conn, "SELECT * FROM site_maps WHERE site_id = ?", (site_id,))
+        log_activity(
+            conn,
+            "orthomosaic_applied_to_map",
+            f"Set site aerial map to {label}.",
+            site_id=site_id,
+            payload={"survey_id": survey_id, "version_num": next_ver},
+        )
+    return jsonify({"map": _public_map(row), "survey_id": survey_id})
+
+
+@api.post("/sites/<int:site_id>/odm-import")
+def import_opendronemap_outputs(site_id: int):
+    """Import OpenDroneMap outputs (odm_textured_model .glb/.gltf/.obj and/or odm_orthophoto)."""
+    import shutil
+
+    mesh_file = request.files.get("mesh")
+    ortho_file = request.files.get("orthophoto")
+    if (not mesh_file or not mesh_file.filename) and (not ortho_file or not ortho_file.filename):
+        return error("Choose an OpenDroneMap 3D mesh (.glb/.gltf/.obj) and/or orthophoto (.png/.jpg/.tif).", 400)
+
+    with db() as conn:
+        if not _site(conn, site_id):
+            return error("Site not found.", 404)
+
+    now = utcnow()
+    ver = "".join(ch for ch in now if ch.isalnum()) or "1"
+    ortho_meta = None
+
+    if mesh_file and mesh_file.filename:
+        ext = Path(secure_filename(mesh_file.filename)).suffix.lower()
+        if ext not in ALLOWED_MODEL_EXTENSIONS:
+            return error("OpenDroneMap 3D mesh must be .glb, .gltf, or .obj.", 400)
+        stored = uploads_dir() / "models3d" / f"site-{site_id}{ext}"
+        stored.parent.mkdir(parents=True, exist_ok=True)
+        if stored.exists():
+            stored.unlink()
+        recon_dir = uploads_dir() / "models3d" / f"site-{site_id}-recon"
+        if recon_dir.exists():
+            shutil.rmtree(recon_dir, ignore_errors=True)
+        mesh_file.save(stored)
+        with db() as conn:
+            existing = query_one(conn, "SELECT id FROM site_maps WHERE site_id = ?", (site_id,))
+            if existing:
+                conn.execute(
+                    "UPDATE site_maps SET model_path = ?, model_name = ?, updated_at = ? WHERE site_id = ?",
+                    (str(stored), mesh_file.filename, now, site_id),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO site_maps (site_id, model_path, model_name, coordinate_mode, updated_at) VALUES (?, ?, ?, 'aerial_pixels', ?)",
+                    (site_id, str(stored), mesh_file.filename, now),
+                )
+
+    if ortho_file and ortho_file.filename:
+        ext = Path(secure_filename(ortho_file.filename)).suffix.lower()
+        if ext not in (ALLOWED_IMAGE_EXTENSIONS | {".tif", ".tiff"}):
+            return error("OpenDroneMap orthophoto must be PNG, JPG, WEBP, BMP, or GeoTIFF (.tif/.tiff).", 400)
+        ortho_dir = _ortho_dir(site_id)
+        ortho_jpg = ortho_dir / "orthomosaic.jpg"
+        try:
+            w, h = _save_orthomosaic_image(ortho_file, ortho_jpg)
+        except Exception as exc:
+            return error(f"Could not read OpenDroneMap orthophoto: {exc}", 400)
+        ortho_meta = {
+            "url": f"/api/sites/{site_id}/orthomosaic/image?v={ver}",
+            "width": w,
+            "height": h,
+            "views_stitched": 1,
+            "method": "opendronemap_orthophoto",
+            "source_kind": "opendronemap",
+            "source_name": ortho_file.filename,
+            "created_at": now,
+        }
+        (ortho_dir / "orthomosaic.json").write_text(json.dumps(ortho_meta), encoding="utf-8")
+
+    with db() as conn:
+        row = query_one(conn, "SELECT * FROM site_maps WHERE site_id = ?", (site_id,))
+        log_activity(
+            conn,
+            "odm_imported",
+            f"Imported OpenDroneMap assets (mesh: {mesh_file.filename if mesh_file and mesh_file.filename else '—'}, orthophoto: {ortho_file.filename if ortho_file and ortho_file.filename else '—'}).",
+            site_id=site_id,
+        )
+    return jsonify({"map": _public_map(row), "orthomosaic": ortho_meta}), 201
 
 
 # --- Survey versions & side-by-side comparison ---

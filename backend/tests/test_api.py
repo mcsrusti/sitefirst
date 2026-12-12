@@ -583,3 +583,64 @@ def test_ai_survey_synthesizes_truck_route_without_drawn_routes(client):
     assert approved.status_code == 200
     assert approved.get_json()["approval_status"] == "approved"
     assert approved.get_json()["approved_by"] == "Alex"
+
+
+def test_orthomosaic_stitch_and_odm_import(client):
+    from PIL import Image
+
+    site_id = client.post("/api/sites", json={"name": "Ortho ODM Yard"}).get_json()["id"]
+    rng = np.random.default_rng(7)
+    wide = np.zeros((240, 420, 3), dtype=np.uint8)
+    wide[:, :] = (40, 55, 45)
+    for _ in range(220):
+        cx = int(rng.integers(10, 410))
+        cy = int(rng.integers(10, 230))
+        rad = int(rng.integers(4, 12))
+        color = tuple(int(c) for c in rng.integers(70, 255, size=3))
+        cv2.circle(wide, (cx, cy), rad, color, -1)
+        cv2.rectangle(wide, (cx - 2, cy - 2), (cx + 2, cy + 2), (255, 255, 255), 1)
+
+    crop1 = wide[:, :300]
+    crop2 = wide[:, 110:]
+    _, b1 = cv2.imencode(".jpg", crop1)
+    _, b2 = cv2.imencode(".jpg", crop2)
+
+    stitched = client.post(
+        f"/api/sites/{site_id}/orthomosaic",
+        data={
+            "files": [
+                (io.BytesIO(b1.tobytes()), "tile1.jpg"),
+                (io.BytesIO(b2.tobytes()), "tile2.jpg"),
+            ]
+        },
+        content_type="multipart/form-data",
+    )
+    assert stitched.status_code == 201, stitched.get_json()
+    ortho = stitched.get_json()["orthomosaic"]
+    assert ortho["width"] >= 300
+    assert ortho["views_stitched"] == 2
+
+    img_res = client.get(f"/api/sites/{site_id}/orthomosaic/image")
+    assert img_res.status_code == 200
+    assert img_res.mimetype == "image/jpeg"
+
+    applied = client.post(f"/api/sites/{site_id}/orthomosaic/apply-to-map", json={})
+    assert applied.status_code == 200
+    assert applied.get_json()["map"]["image_url"] is not None
+
+    # Test OpenDroneMap import (mesh + TIFF orthophoto)
+    tiff_buf = io.BytesIO()
+    Image.new("RGB", (320, 240), (90, 120, 80)).save(tiff_buf, format="TIFF")
+    tiff_buf.seek(0)
+    obj_bytes = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
+    odm = client.post(
+        f"/api/sites/{site_id}/odm-import",
+        data={
+            "mesh": (io.BytesIO(obj_bytes), "odm_textured_model.obj"),
+            "orthophoto": (tiff_buf, "odm_orthophoto.tif"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert odm.status_code == 201, odm.get_json()
+    assert odm.get_json()["map"]["model_name"] == "odm_textured_model.obj"
+    assert odm.get_json()["orthomosaic"]["method"] == "opendronemap_orthophoto"
