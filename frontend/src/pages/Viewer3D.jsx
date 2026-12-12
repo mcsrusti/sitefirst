@@ -275,6 +275,7 @@ export default function Viewer3D() {
         } else if (orthoTextureUrl) {
           const texture = new THREE.TextureLoader().load(orthoTextureUrl);
           texture.colorSpace = THREE.SRGBColorSpace;
+          if (!modelName.endsWith(".obj")) texture.flipY = false;
           object.traverse((child) => {
             if (child.isMesh) {
               child.material = new THREE.MeshStandardMaterial({
