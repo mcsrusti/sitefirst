@@ -18,6 +18,12 @@ DECISIONS = {
     "ground_verification": "needs_ground_verification",
     "proceed": "reviewed",
 }
+DECISION_ALIASES = {
+    "hold_entry": "hold",
+    "request_further_inspection": "ground_verification",
+    "approve_entry": "proceed",
+    "approve_after_checks": "proceed",
+}
 PHYSICAL_TEMPLATES = [
     (
         "Measure atmospheric / gas conditions with calibrated instruments before entry.",
@@ -497,9 +503,9 @@ def check_evidence(check_id: int):
 @api.post("/inspections/<int:inspection_id>/decision")
 def record_decision(inspection_id: int):
     payload = request.get_json(silent=True) or {}
-    decision = payload.get("decision")
+    decision = DECISION_ALIASES.get(payload.get("decision"), payload.get("decision"))
     if decision not in DECISIONS:
-        return error("Choose hold, ground verification, or proceed after review.", 400)
+        return error("Choose Hold entry, Request further inspection, or Approve entry after required checks.", 400)
     if not payload.get("acknowledged"):
         return error("Confirm that AI output is decision support and does not approve entry by itself.", 400)
     reason = (payload.get("reason") or "").strip()

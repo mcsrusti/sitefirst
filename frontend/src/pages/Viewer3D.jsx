@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
@@ -7,12 +7,83 @@ import { api, apiJson, formatStamp, titleCase } from "../services/api";
 import { useApp } from "../context/AppState";
 import { Badge, EmptyState, PageHeader, statusTone } from "../components/ui";
 
+const PIPELINE_STAGES = [
+  {
+    id: "sfm",
+    step: "Step 4",
+    name: "Structure from Motion (SfM)",
+    short: "Sparse point cloud",
+    detail:
+      "Estimates camera positions, orientations, image relations, and matched 3D features to build an initial sparse point cloud (X: horizontal, Y: ground direction, Z: height).",
+  },
+  {
+    id: "mvs",
+    step: "Step 5",
+    name: "Multi-View Stereo (MVS)",
+    short: "Dense point cloud",
+    detail: "Uses multi-image correspondences to estimate additional surface detail and generate a dense point cloud.",
+  },
+  {
+    id: "mesh",
+    step: "Step 6",
+    name: "Mesh generation",
+    short: "3D triangle mesh",
+    detail: "Connects neighbouring surface points with triangular surfaces to form the visible 3D shape.",
+  },
+  {
+    id: "texture",
+    step: "Step 7",
+    name: "Texture mapping",
+    short: "Textured 3D model",
+    detail: "Applies colours and visual details from the original photographs onto the 3D mesh.",
+  },
+];
+
+function buildPointsObject(pointsData, pointSize = 0.055) {
+  const positions = new Float32Array(pointsData.length * 3);
+  const colors = new Float32Array(pointsData.length * 3);
+  for (let i = 0; i < pointsData.length; i += 1) {
+    const [x, y, z, r = 42, g = 171, b = 139] = pointsData[i];
+    positions[i * 3] = x;
+    positions[i * 3 + 1] = y;
+    positions[i * 3 + 2] = z;
+    colors[i * 3] = r / 255;
+    colors[i * 3 + 1] = g / 255;
+    colors[i * 3 + 2] = b / 255;
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  const material = new THREE.PointsMaterial({ size: pointSize, vertexColors: true, sizeAttenuation: true });
+  return new THREE.Points(geometry, material);
+}
+
+function buildMeshGeometry(meshData) {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(meshData.positions || [], 3));
+  if (meshData.uvs?.length) {
+    geometry.setAttribute("uv", new THREE.Float32BufferAttribute(meshData.uvs, 2));
+  }
+  if (meshData.colors?.length) {
+    geometry.setAttribute("color", new THREE.Float32BufferAttribute(meshData.colors, 3));
+  }
+  if (meshData.indices?.length) {
+    geometry.setIndex(meshData.indices);
+  }
+  geometry.computeVertexNormals();
+  return geometry;
+}
+
 export default function Viewer3D() {
-  const { siteId, toast } = useApp();
+  const { siteId, videos, videoId, toast } = useApp();
   const mountRef = useRef(null);
   const cameraRef = useRef(null);
   const controlsRef = useRef(null);
   const [siteMap, setSiteMap] = useState(null);
+  const [recon, setRecon] = useState(null);
+  const [stage, setStage] = useState("texture");
+  const [reconstructing, setReconstructing] = useState(false);
+  const [selectedVideoId, setSelectedVideoId] = useState("");
   const [pins, setPins] = useState([]);
   const [hazards, setHazards] = useState([]);
   const [label, setLabel] = useState("Inspection pin");
@@ -22,16 +93,32 @@ export default function Viewer3D() {
   const pickModeRef = useRef(false);
   pickModeRef.current = pickMode;
 
-  useEffect(() => {
+  const loadAll = useCallback(async () => {
     if (!siteId) return;
-    api(`/api/sites/${siteId}/map`).then((data) => setSiteMap(data.map)).catch((error) => toast(error.message, "error"));
-    api(`/api/sites/${siteId}/pins?space=model3d`).then((data) => setPins(data.pins)).catch(() => setPins([]));
-    api(`/api/hazards?site_id=${siteId}`).then((data) => setHazards(data.hazards)).catch(() => setHazards([]));
-  }, [siteId, toast]);
+    const [mapRes, reconRes, pinRes, hazRes] = await Promise.all([
+      api(`/api/sites/${siteId}/map`),
+      api(`/api/sites/${siteId}/reconstruction`).catch(() => ({ reconstruction: null })),
+      api(`/api/sites/${siteId}/pins?space=model3d`).catch(() => ({ pins: [] })),
+      api(`/api/hazards?site_id=${siteId}`).catch(() => ({ hazards: [] })),
+    ]);
+    setSiteMap(mapRes.map);
+    setRecon(reconRes.reconstruction || null);
+    setPins(pinRes.pins || []);
+    setHazards(hazRes.hazards || []);
+  }, [siteId]);
+
+  useEffect(() => {
+    loadAll().catch((error) => toast(error.message, "error"));
+  }, [loadAll, toast]);
+
+  useEffect(() => {
+    if (videoId) setSelectedVideoId(String(videoId));
+    else if (videos.length) setSelectedVideoId(String(videos[0].id));
+  }, [videoId, videos]);
 
   useEffect(() => {
     const mount = mountRef.current;
-    if (!mount || !siteMap?.model_url) return undefined;
+    if (!mount || (!siteMap?.model_url && !recon)) return undefined;
     const width = mount.clientWidth || 640;
     const height = 500;
     const scene = new THREE.Scene();
@@ -46,11 +133,12 @@ export default function Viewer3D() {
     mount.innerHTML = "";
     mount.appendChild(renderer.domElement);
 
-    scene.add(new THREE.AmbientLight(0xffffff, 0.75));
+    scene.add(new THREE.AmbientLight(0xffffff, 0.85));
     const key = new THREE.DirectionalLight(0xffffff, 1);
     key.position.set(5, 8, 4);
     scene.add(key);
     scene.add(new THREE.GridHelper(10, 10, "#1F8A70", "#1C3A63"));
+    scene.add(new THREE.AxesHelper(2.2));
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
@@ -58,22 +146,124 @@ export default function Viewer3D() {
 
     const group = new THREE.Group();
     scene.add(group);
-    const url = siteMap.model_url;
-    const modelName = (siteMap.model_name || "").toLowerCase();
-    const done = (object) => {
-      const box = new THREE.Box3().setFromObject(object);
-      const size = box.getSize(new THREE.Vector3());
-      const max = Math.max(size.x, size.y, size.z) || 1;
-      object.scale.setScalar(4 / max);
-      box.setFromObject(object);
-      const center = box.getCenter(new THREE.Vector3());
-      object.position.sub(center);
-      group.add(object);
-    };
-    if (modelName.endsWith(".obj")) {
-      new OBJLoader().load(url, done, undefined, (error) => toast(String(error?.message || error), "error"));
-    } else {
-      new GLTFLoader().load(url, (gltf) => done(gltf.scene), undefined, (error) => toast(String(error?.message || error), "error"));
+
+    if (recon) {
+      if (stage === "sfm") {
+        if (recon.sparse_points?.length) {
+          group.add(buildPointsObject(recon.sparse_points, 0.08));
+        }
+        (recon.cameras || []).forEach((cam) => {
+          const pos = new THREE.Vector3(...(cam.position || [0, 0, 0]));
+          const dir = new THREE.Vector3(...(cam.forward || [0, 0, 1])).normalize();
+          const cone = new THREE.Mesh(
+            new THREE.ConeGeometry(0.11, 0.24, 4),
+            new THREE.MeshStandardMaterial({ color: "#F59E0B", emissive: "#78350F" })
+          );
+          cone.position.copy(pos);
+          cone.lookAt(pos.clone().add(dir));
+          cone.rotateX(Math.PI / 2);
+          group.add(cone);
+          group.add(new THREE.ArrowHelper(dir, pos, 0.55, 0xfbbf24, 0.14, 0.08));
+        });
+      } else if (stage === "mvs") {
+        if (recon.dense_points?.length) {
+          group.add(buildPointsObject(recon.dense_points, 0.045));
+        }
+      } else if (stage === "mesh") {
+        const geom = buildMeshGeometry(recon.mesh || {});
+        if (geom.getIndex() && geom.getIndex().count > 0) {
+          const solid = new THREE.Mesh(
+            geom,
+            new THREE.MeshStandardMaterial({
+              color: "#94A3B8",
+              roughness: 0.75,
+              metalness: 0.1,
+              side: THREE.DoubleSide,
+              flatShading: true,
+            })
+          );
+          const wire = new THREE.Mesh(
+            geom,
+            new THREE.MeshBasicMaterial({ color: "#2AAB8B", wireframe: true, transparent: true, opacity: 0.55 })
+          );
+          group.add(solid);
+          group.add(wire);
+        } else if (recon.dense_points?.length) {
+          group.add(buildPointsObject(recon.dense_points, 0.045));
+        }
+      } else {
+        const geom = buildMeshGeometry(recon.mesh || {});
+        const texUrl = recon.steps?.texture?.texture_url;
+        if (geom.getIndex() && geom.getIndex().count > 0 && texUrl) {
+          const texture = new THREE.TextureLoader().load(`${texUrl}?v=${encodeURIComponent(siteMap?.updated_at || "1")}`);
+          texture.colorSpace = THREE.SRGBColorSpace;
+          const mesh = new THREE.Mesh(
+            geom,
+            new THREE.MeshStandardMaterial({
+              map: texture,
+              roughness: 0.85,
+              side: THREE.DoubleSide,
+            })
+          );
+          group.add(mesh);
+        } else if (geom.getIndex() && geom.getIndex().count > 0) {
+          group.add(
+            new THREE.Mesh(
+              geom,
+              new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide })
+            )
+          );
+        } else if (recon.dense_points?.length) {
+          group.add(buildPointsObject(recon.dense_points, 0.05));
+        }
+      }
+    } else if (siteMap?.model_url) {
+      const url = siteMap.model_url;
+      const modelName = (siteMap.model_name || "").toLowerCase();
+      const done = (object) => {
+        const box = new THREE.Box3().setFromObject(object);
+        const size = box.getSize(new THREE.Vector3());
+        const max = Math.max(size.x, size.y, size.z) || 1;
+        object.scale.setScalar(4 / max);
+        box.setFromObject(object);
+        const center = box.getCenter(new THREE.Vector3());
+        object.position.sub(center);
+
+        if (stage === "sfm" || stage === "mvs") {
+          const stride = stage === "sfm" ? 4 : 1;
+          const sampled = [];
+          object.traverse((child) => {
+            if (child.isMesh && child.geometry?.attributes?.position) {
+              child.updateWorldMatrix(true, false);
+              const posAttr = child.geometry.attributes.position;
+              const v = new THREE.Vector3();
+              for (let i = 0; i < posAttr.count; i += stride) {
+                v.fromBufferAttribute(posAttr, i).applyMatrix4(child.matrixWorld);
+                sampled.push([v.x, v.y, v.z, 42, 171, 139]);
+              }
+            }
+          });
+          if (sampled.length) {
+            group.add(buildPointsObject(sampled, stage === "sfm" ? 0.09 : 0.045));
+            return;
+          }
+        } else if (stage === "mesh") {
+          object.traverse((child) => {
+            if (child.isMesh) {
+              child.material = new THREE.MeshBasicMaterial({
+                color: "#2AAB8B",
+                wireframe: true,
+              });
+            }
+          });
+        }
+        group.add(object);
+      };
+      if (modelName.endsWith(".obj")) {
+        new OBJLoader().load(url, done, undefined, (error) => toast(String(error?.message || error), "error"));
+      } else {
+        new GLTFLoader().load(url, (gltf) => done(gltf.scene), undefined, (error) => toast(String(error?.message || error), "error"));
+      }
     }
 
     pins.forEach((pin) => {
@@ -130,7 +320,7 @@ export default function Viewer3D() {
       renderer.dispose();
       mount.innerHTML = "";
     };
-  }, [siteMap, pins, toast]);
+  }, [siteMap, recon, stage, pins, toast]);
 
   async function upload(event) {
     const file = event.target.files?.[0];
@@ -140,9 +330,54 @@ export default function Viewer3D() {
     try {
       const data = await api(`/api/sites/${siteId}/model`, { method: "POST", body });
       setSiteMap(data.map);
+      setRecon(null);
+      setStage("texture");
       toast("3D model uploaded.", "success");
     } catch (error) {
       toast(error.message, "error");
+    }
+  }
+
+  async function reconstructFromPhotos(event) {
+    const files = Array.from(event.target.files || []);
+    event.target.value = "";
+    if (files.length < 2) {
+      return toast("Select at least 2 overlapping photos for SfM + MVS reconstruction.", "error");
+    }
+    const body = new FormData();
+    files.forEach((f) => body.append("files", f));
+    setReconstructing(true);
+    try {
+      const data = await api(`/api/sites/${siteId}/reconstruct`, { method: "POST", body });
+      setSiteMap(data.map);
+      setRecon(data.reconstruction);
+      setStage("texture");
+      toast("3D reconstruction completed (SfM → MVS → Mesh → Texture).", "success");
+    } catch (error) {
+      toast(error.message, "error");
+    } finally {
+      setReconstructing(false);
+    }
+  }
+
+  async function reconstructFromVideo() {
+    if (!selectedVideoId) {
+      return toast("Select an uploaded drone video first.", "error");
+    }
+    setReconstructing(true);
+    try {
+      const data = await apiJson(`/api/sites/${siteId}/reconstruct`, "POST", {
+        video_id: Number(selectedVideoId),
+        num_frames: 5,
+      });
+      setSiteMap(data.map);
+      setRecon(data.reconstruction);
+      setStage("texture");
+      toast("3D reconstruction from video keyframes completed.", "success");
+    } catch (error) {
+      toast(error.message, "error");
+    } finally {
+      setReconstructing(false);
     }
   }
 
@@ -184,22 +419,95 @@ export default function Viewer3D() {
     }
   }
 
+  const hasModel = Boolean(siteMap?.model_url || recon);
+  const activeStageMeta = PIPELINE_STAGES.find((s) => s.id === stage) || PIPELINE_STAGES[3];
+
   return (
     <div>
       <PageHeader
-        title="3D Visualization"
-        subtitle="Load a prepared GLB, GLTF or OBJ model, including meshes exported from OpenDroneMap. SITEFIRST does not reconstruct a model from video."
+        title="3D Visualization & Photogrammetry"
+        subtitle="Reconstruct a 3D site model from overlapping drone photos or video keyframes (SfM → MVS → Mesh → Texture), or load an exported GLB, GLTF or OBJ mesh."
       />
-      {!siteMap?.model_url ? (
-        <EmptyState
-          title="No 3D model for this site"
-          body="Upload a GLB, GLTF or OBJ model exported from OpenDroneMap or another photogrammetry tool. Ordinary drone video is not faked as a 3D reconstruction."
-          action={
-            <label className="btn-primary cursor-pointer">
-              Upload 3D model
+
+      <section className="card mb-4 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-navy-900">Photogrammetry pipeline (Steps 4–7)</h2>
+            <p className="text-xs text-slate-500">
+              Generate a sparse point cloud (SfM), dense point cloud (MVS), triangle mesh, and textured 3D model, or upload an external mesh.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <label className={`btn-primary cursor-pointer ${reconstructing ? "opacity-60 pointer-events-none" : ""}`}>
+              {reconstructing ? "Reconstructing…" : "Reconstruct from photos (2+)"}
+              <input className="hidden" type="file" accept="image/*" multiple onChange={reconstructFromPhotos} />
+            </label>
+            {videos.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <select
+                  className="field max-w-[200px] py-1.5 text-xs"
+                  value={selectedVideoId}
+                  onChange={(e) => setSelectedVideoId(e.target.value)}
+                >
+                  {videos.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.original_name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn-navy py-1.5 text-xs"
+                  disabled={reconstructing}
+                  onClick={reconstructFromVideo}
+                >
+                  Reconstruct from video
+                </button>
+              </div>
+            )}
+            <label className="btn-ghost cursor-pointer">
+              Upload GLB / GLTF / OBJ
               <input className="hidden" type="file" accept=".glb,.gltf,.obj" onChange={upload} />
             </label>
-          }
+          </div>
+        </div>
+
+        <div className="mt-3 grid gap-2 md:grid-cols-4">
+          {PIPELINE_STAGES.map((item) => {
+            const active = stage === item.id;
+            const stepStats = recon?.steps?.[item.id];
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setStage(item.id)}
+                className={`rounded-xl border p-3 text-left transition ${
+                  active ? "border-mint-500 bg-mint-100/70 ring-1 ring-mint-500" : "border-slate-200 bg-slate-50 hover:border-slate-300"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wide text-mint-500">{item.step}</span>
+                  {stepStats && (
+                    <Badge tone="navy">
+                      {item.id === "sfm" && `${stepStats.sparse_point_count} pts`}
+                      {item.id === "mvs" && `${stepStats.dense_point_count} pts`}
+                      {item.id === "mesh" && `${stepStats.triangle_count} tris`}
+                      {item.id === "texture" && "Textured"}
+                    </Badge>
+                  )}
+                </div>
+                <div className="mt-0.5 text-xs font-bold text-navy-900">{item.name}</div>
+                <div className="mt-0.5 text-[11px] text-slate-600">{item.short}</div>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {!hasModel ? (
+        <EmptyState
+          title="No 3D model for this site"
+          body="Upload 2 or more overlapping drone photos above, reconstruct keyframes from a drone video, or upload a prepared GLB, GLTF or OBJ mesh."
         />
       ) : (
         <div className="grid gap-4 lg:grid-cols-[1fr_320px]">
@@ -220,10 +528,32 @@ export default function Viewer3D() {
                 </button>
               </div>
             </div>
+
+            <div className="card mt-3 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-navy-900">
+                  {activeStageMeta.step}: {activeStageMeta.name}
+                </span>
+                <span className="text-slate-500">
+                  Point cloud axes: <strong>X</strong> horizontal · <strong>Y</strong> other ground direction · <strong>Z</strong> height
+                </span>
+              </div>
+              <p className="mt-1 text-slate-600">{activeStageMeta.detail}</p>
+              {recon?.steps && (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <Badge tone="slate">Views: {recon.views_used}</Badge>
+                  <Badge tone="slate">Cameras estimated (SfM): {recon.steps.sfm?.camera_count}</Badge>
+                  <Badge tone="slate">Matched features: {recon.steps.sfm?.matched_features}</Badge>
+                  <Badge tone="slate">Sparse cloud: {recon.steps.sfm?.sparse_point_count} pts</Badge>
+                  <Badge tone="slate">Dense cloud (MVS): {recon.steps.mvs?.dense_point_count} pts</Badge>
+                  <Badge tone="slate">Mesh triangles: {recon.steps.mesh?.triangle_count}</Badge>
+                </div>
+              )}
+            </div>
           </div>
           <aside className="space-y-4">
             <section className="card p-4">
-              <p className="truncate text-sm font-semibold">{siteMap.model_name}</p>
+              <p className="truncate text-sm font-semibold">{siteMap?.model_name || "Reconstructed 3D Model"}</p>
               <div className="mt-2 flex gap-2">
                 <label className="btn-ghost cursor-pointer">
                   Replace
@@ -232,7 +562,10 @@ export default function Viewer3D() {
                 <button
                   className="btn-danger"
                   onClick={() =>
-                    api(`/api/sites/${siteId}/model`, { method: "DELETE" }).then(() => setSiteMap({ ...siteMap, model_url: null }))
+                    api(`/api/sites/${siteId}/model`, { method: "DELETE" }).then(() => {
+                      setSiteMap({ ...siteMap, model_url: null });
+                      setRecon(null);
+                    })
                   }
                 >
                   Remove

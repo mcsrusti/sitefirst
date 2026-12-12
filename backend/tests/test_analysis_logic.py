@@ -83,3 +83,37 @@ def test_pdf_contains_sitefirst_header():
         }
     )
     assert payload.startswith(b"%PDF")
+
+
+def test_route_distance_blockage_and_ai_suggestion():
+    tracks = [
+        {
+            "track_id": 10,
+            "class_name": "truck",
+            "points": [
+                {"t": 1.0, "frame": 1, "cx": 50, "cy": 10},
+                {"t": 5.0, "frame": 41, "cx": 50, "cy": 90},
+            ],
+        }
+    ]
+    routes = [
+        {"id": 1, "name": "Route A", "entrance": "Gate 1", "destination": "Bay 1", "width": 20, "points": [[0, 50], [100, 50]]},
+        {"id": 2, "name": "Route B", "entrance": "Gate 2", "destination": "Bay 1", "width": 20, "points": [[0, 120], [120, 120]]},
+    ]
+    zones = [
+        {"id": 1, "name": "Blocked Gate 1", "zone_type": "blocked_entrance", "polygon": [[0, 40], [20, 40], [20, 60], [0, 60]]},
+    ]
+    compared = compare_routes(tracks, routes, zones, identity, [], meters_per_pixel=1.5)
+    by_name = {r["route_name"]: r for r in compared["routes"]}
+    assert by_name["Route A"]["distance_m"] == 150.0
+    assert by_name["Route A"]["distance_display"] == "150 m"
+    assert by_name["Route A"]["blockage_count"] >= 1
+    assert by_name["Route A"]["is_blocked"] is True
+    assert by_name["Route A"]["ai_recommendation"]["label"] == "Avoid"
+
+    assert by_name["Route B"]["distance_m"] == 180.0
+    assert by_name["Route B"]["blockage_count"] == 0
+    assert by_name["Route B"]["blockage_status"] == "Clear"
+    assert compared["recommendation"]["recommended_route_name"] == "Route B"
+    assert compared["recommendation"]["distance_display"] == "180 m"
+    assert compared["recommendation"]["blockage_status"] == "Clear"

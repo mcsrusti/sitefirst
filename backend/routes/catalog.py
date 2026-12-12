@@ -20,7 +20,8 @@ from database import db, log_activity, query_all, query_one, utcnow
 from routes.util import api, error, latest_job, load_zones, map_transform, normalize_points, read_json, within
 from services.media import extract_frame_jpeg
 from services.geometry import point_in_polygon, point_to_polyline_distance
-from services.route_analyzer import compare_routes, compute_homography, evaluate_zones
+from services.reconstruction import extract_video_keyframes, reconstruct_from_images
+from services.route_analyzer import build_ai_survey, compare_routes, compute_homography, evaluate_zones, identity
 
 
 def _site(conn, site_id):
@@ -329,6 +330,38 @@ def clear_calibration(site_id: int):
     return jsonify({"map": _public_map(row)})
 
 
+@api.put("/sites/<int:site_id>/map/scale")
+def update_map_scale(site_id: int):
+    payload = request.get_json(silent=True) or {}
+    raw = payload.get("meters_per_pixel")
+    if raw in (None, ""):
+        meters = None
+    else:
+        try:
+            meters = float(raw)
+        except (TypeError, ValueError):
+            return error("Metres per pixel must be a positive number.", 400)
+        if meters <= 0:
+            return error("Metres per pixel must be greater than zero.", 400)
+    with db() as conn:
+        row = query_one(conn, "SELECT * FROM site_maps WHERE site_id = ?", (site_id,))
+        if not row:
+            return error("Upload a site map image before setting scale.", 400)
+        conn.execute(
+            "UPDATE site_maps SET meters_per_pixel = ?, updated_at = ? WHERE site_id = ?",
+            (meters, utcnow(), site_id),
+        )
+        row = query_one(conn, "SELECT * FROM site_maps WHERE site_id = ?", (site_id,))
+        log_activity(
+            conn,
+            "map_scale_updated",
+            f"Updated site map scale to {meters} m/px." if meters else "Cleared site map metres-per-pixel scale.",
+            site_id=site_id,
+            payload={"meters_per_pixel": meters},
+        )
+    return jsonify({"map": _public_map(row)})
+
+
 @api.get("/sites/<int:site_id>/pins")
 def list_pins(site_id: int):
     space = request.args.get("space")
@@ -490,13 +523,19 @@ def create_route(site_id: int):
         return error(str(exc), 400)
     if len(points) < 2:
         return error("A route needs at least two points.", 400)
+    route_type = payload.get("route_type") or "pedestrian"
+    if route_type not in {"truck", "pedestrian"}:
+        return error("Route type must be truck or pedestrian.", 400)
+    source = payload.get("source") or "surveyor"
+    if source not in {"surveyor", "ai"}:
+        source = "surveyor"
     with db() as conn:
         if not _site(conn, site_id):
             return error("Site not found.", 404)
         cursor = conn.execute(
             """
-            INSERT INTO routes (site_id, inspection_id, name, entrance, destination, points, width, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO routes (site_id, inspection_id, name, entrance, destination, points, width, route_type, source, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 site_id,
@@ -506,6 +545,8 @@ def create_route(site_id: int):
                 (payload.get("destination") or "").strip(),
                 json.dumps(points),
                 float(payload.get("width") or 24),
+                route_type,
+                source,
                 utcnow(),
             ),
         )
@@ -513,10 +554,10 @@ def create_route(site_id: int):
         log_activity(
             conn,
             "route_created",
-            f"Saved walking route {name}.",
+            f"Saved {route_type} route {name}.",
             site_id=site_id,
             inspection_id=payload.get("inspection_id"),
-            payload={"route_id": route["id"]},
+            payload={"route_id": route["id"], "route_type": route_type, "source": source},
         )
     route["points"] = points
     return jsonify(route), 201
@@ -565,6 +606,41 @@ def delete_route(route_id: int):
         conn.execute("DELETE FROM routes WHERE id = ?", (route_id,))
         log_activity(conn, "route_deleted", f"Deleted route {route['name']}.", site_id=route["site_id"])
     return jsonify({"deleted": route_id})
+
+
+@api.post("/routes/<int:route_id>/approve")
+def approve_route(route_id: int):
+    payload = request.get_json(silent=True) or {}
+    status = payload.get("approval_status") or "approved"
+    if status not in {"pending", "approved", "rejected", "needs_check"}:
+        return error("Approval status must be pending, approved, rejected, or needs_check.", 400)
+    approver = (payload.get("approved_by") or "").strip()
+    notes = (payload.get("approval_notes") or "").strip()
+    if status in {"approved", "rejected"} and not approver:
+        return error("Enter the verifier / surveyor name before approving or rejecting a route.", 400)
+    now = utcnow() if status != "pending" else None
+    with db() as conn:
+        route = query_one(conn, "SELECT * FROM routes WHERE id = ?", (route_id,))
+        if not route:
+            return error("Route not found.", 404)
+        conn.execute(
+            """
+            UPDATE routes
+            SET approval_status = ?, approved_by = ?, approval_notes = ?, approved_at = ?
+            WHERE id = ?
+            """,
+            (status, approver, notes, now, route_id),
+        )
+        updated = query_one(conn, "SELECT * FROM routes WHERE id = ?", (route_id,))
+        log_activity(
+            conn,
+            f"route_{status}",
+            f"Route '{route['name']}' marked {status.replace('_', ' ')} by {approver or 'supervisor'}.",
+            site_id=route["site_id"],
+            payload={"route_id": route_id, "approval_status": status, "approved_by": approver},
+        )
+    updated["points"] = json.loads(updated["points"])
+    return jsonify(updated)
 
 
 def _tracking_bundle(video_id: int, site_id: int):
@@ -663,14 +739,29 @@ def compare():
             routes = query_all(conn, "SELECT * FROM routes WHERE site_id = ? ORDER BY id", (site_id,))
             route_ids = [r["id"] for r in routes]
         pins = query_all(conn, "SELECT * FROM map_pins WHERE site_id = ? AND space = 'map2d'", (site_id,))
+        survey_changes = query_all(
+            conn,
+            "SELECT * FROM survey_changes WHERE site_id = ? AND status IN ('open', 'reopened_review')",
+            (site_id,),
+        )
     if not routes:
         return error("Draw and save at least one route before comparing.", 400)
     for route in routes:
         route["points"] = json.loads(route["points"])
     proximity = [e for e in tracking.get("events") or [] if e.get("event_type") == "potential_proximity"]
-    results = compare_routes(tracking["tracks"], routes, zones, transform, proximity, pins=pins)
+    meters_per_pixel = site_map.get("meters_per_pixel") if site_map else None
+    results = compare_routes(
+        tracking["tracks"],
+        routes,
+        zones,
+        transform,
+        proximity,
+        pins=pins,
+        meters_per_pixel=meters_per_pixel,
+        survey_changes=survey_changes,
+    )
     results["coordinate_mode"] = coord_mode
-    results["meters_per_pixel"] = site_map.get("meters_per_pixel") if site_map else None
+    results["meters_per_pixel"] = meters_per_pixel
     if coord_mode.startswith("uncalibrated"):
         results["calibration_note"] = (
             "Aerial image is not calibrated with 4 point pairs yet; tracks were proportionally scaled to the aerial "
@@ -807,6 +898,8 @@ def download_model(site_id: int):
 
 @api.delete("/sites/<int:site_id>/model")
 def delete_model(site_id: int):
+    import shutil
+
     with db() as conn:
         row = query_one(conn, "SELECT * FROM site_maps WHERE site_id = ?", (site_id,))
         if not row or not row.get("model_path"):
@@ -814,13 +907,195 @@ def delete_model(site_id: int):
         path = Path(row["model_path"])
         if path.exists():
             path.unlink()
+        recon_dir = uploads_dir() / "models3d" / f"site-{site_id}-recon"
+        if recon_dir.exists():
+            shutil.rmtree(recon_dir, ignore_errors=True)
         conn.execute("UPDATE site_maps SET model_path = NULL, model_name = NULL WHERE site_id = ?", (site_id,))
     return jsonify({"deleted": True})
+
+
+@api.get("/sites/<int:site_id>/reconstruction")
+def get_reconstruction(site_id: int):
+    stages_path = uploads_dir() / "models3d" / f"site-{site_id}-recon" / "stages.json"
+    if not stages_path.exists():
+        return jsonify({"reconstruction": None})
+    return jsonify({"reconstruction": json.loads(stages_path.read_text(encoding="utf-8"))})
+
+
+@api.get("/sites/<int:site_id>/reconstruction/texture")
+def get_reconstruction_texture(site_id: int):
+    tex_path = uploads_dir() / "models3d" / f"site-{site_id}-recon" / "texture.jpg"
+    if not tex_path.exists():
+        return error("No reconstruction texture is stored for this site.", 404)
+    return send_file(within(uploads_dir(), tex_path), mimetype="image/jpeg")
+
+
+@api.post("/sites/<int:site_id>/reconstruct")
+def reconstruct_site_model(site_id: int):
+    import shutil
+
+    with db() as conn:
+        if not _site(conn, site_id):
+            return error("Site not found.", 404)
+
+    recon_dir = uploads_dir() / "models3d" / f"site-{site_id}-recon"
+    if recon_dir.exists():
+        shutil.rmtree(recon_dir, ignore_errors=True)
+    input_dir = recon_dir / "inputs"
+    input_dir.mkdir(parents=True, exist_ok=True)
+
+    image_paths: list[Path] = []
+    source_label = "Uploaded site photos"
+
+    uploaded_files = [f for f in request.files.getlist("files") if f and f.filename]
+    if uploaded_files:
+        for idx, upload in enumerate(uploaded_files):
+            ext = Path(secure_filename(upload.filename)).suffix.lower() or ".jpg"
+            if ext not in ALLOWED_IMAGE_EXTENSIONS:
+                return error("Reconstruction photos must be JPG, PNG, WEBP or BMP.", 400)
+            target = input_dir / f"view_{idx:02d}{ext}"
+            upload.save(target)
+            image_paths.append(target)
+        source_label = f"{len(image_paths)} uploaded site photos"
+    else:
+        payload = request.get_json(silent=True) or request.form.to_dict() or {}
+        video_id = payload.get("video_id")
+        if video_id:
+            with db() as conn:
+                video = query_one(conn, "SELECT * FROM videos WHERE id = ? AND site_id = ?", (int(video_id), site_id))
+            if not video:
+                return error("Selected video does not belong to this site.", 404)
+            try:
+                image_paths = extract_video_keyframes(Path(video["path"]), input_dir, num_frames=int(payload.get("num_frames") or 5))
+            except ValueError as exc:
+                return error(str(exc), 400)
+            source_label = f"Video frames: {video['original_name']}"
+        else:
+            return error("Upload at least 2 overlapping photos or select a drone video to reconstruct.", 400)
+
+    try:
+        built = reconstruct_from_images(image_paths, recon_dir, site_id, source_label=source_label)
+    except ValueError as exc:
+        shutil.rmtree(recon_dir, ignore_errors=True)
+        return error(str(exc), 400)
+
+    now = utcnow()
+    model_name = f"site_{site_id}_photogrammetry.obj"
+    with db() as conn:
+        existing = query_one(conn, "SELECT id FROM site_maps WHERE site_id = ?", (site_id,))
+        if existing:
+            conn.execute(
+                "UPDATE site_maps SET model_path = ?, model_name = ?, updated_at = ? WHERE site_id = ?",
+                (built["obj_path"], model_name, now, site_id),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO site_maps (site_id, model_path, model_name, coordinate_mode, updated_at)
+                VALUES (?, ?, ?, 'aerial_pixels', ?)
+                """,
+                (site_id, built["obj_path"], model_name, now),
+            )
+        row = query_one(conn, "SELECT * FROM site_maps WHERE site_id = ?", (site_id,))
+        steps = built["stages"]["steps"]
+        log_activity(
+            conn,
+            "model_reconstructed",
+            (
+                f"Reconstructed 3D site model ({steps['sfm']['sparse_point_count']} sparse SfM points, "
+                f"{steps['mvs']['dense_point_count']} dense MVS points, {steps['mesh']['triangle_count']} mesh triangles)."
+            ),
+            site_id=site_id,
+            payload={"source": source_label, "steps": steps},
+        )
+    return jsonify({"map": _public_map(row), "reconstruction": built["stages"]}), 201
 
 
 # --- Survey versions & side-by-side comparison ---
 
 CHANGE_TYPES = {"new_obstruction", "moved_equipment", "blocked_entrance", "ground_disturbance", "other"}
+
+
+@api.get("/sites/<int:site_id>/ai-survey")
+def get_ai_survey(site_id: int):
+    video_id_raw = request.args.get("video_id")
+    survey_id = request.args.get("survey_id", type=int)
+    use_image_only = video_id_raw == "image"
+    video_id = int(video_id_raw) if (video_id_raw and video_id_raw.isdigit()) else None
+
+    with db() as conn:
+        if not _site(conn, site_id):
+            return error("Site not found.", 404)
+        site_map = _public_map(query_one(conn, "SELECT * FROM site_maps WHERE site_id = ?", (site_id,)))
+        survey = (
+            query_one(conn, "SELECT * FROM site_surveys WHERE id = ? AND site_id = ?", (survey_id, site_id))
+            if survey_id
+            else query_one(conn, "SELECT * FROM site_surveys WHERE site_id = ? ORDER BY version_num DESC, id DESC LIMIT 1", (site_id,))
+        )
+        zones = load_zones(conn, site_id)
+        routes = query_all(conn, "SELECT * FROM routes WHERE site_id = ? ORDER BY id", (site_id,))
+        pins = query_all(conn, "SELECT * FROM map_pins WHERE site_id = ? AND space = 'map2d'", (site_id,))
+        survey_changes = query_all(
+            conn,
+            "SELECT * FROM survey_changes WHERE site_id = ? AND status IN ('open', 'reopened_review')",
+            (site_id,),
+        )
+        video = None
+        if not use_image_only:
+            if video_id:
+                video = query_one(conn, "SELECT * FROM videos WHERE id = ? AND site_id = ?", (video_id, site_id))
+            if not video:
+                video = query_one(
+                    conn,
+                    "SELECT * FROM videos WHERE site_id = ? AND status = 'analysed' ORDER BY id DESC LIMIT 1",
+                    (site_id,),
+                )
+        job = latest_job(video) if video else None
+
+    for route in routes:
+        route["points"] = json.loads(route["points"])
+
+    tracking = read_json(job.get("tracking_path")) if job else None
+    tracks = tracking.get("tracks") or [] if tracking else []
+    proximity = [e for e in (tracking.get("events") or []) if e.get("event_type") == "potential_proximity"] if tracking else []
+    transform, coord_mode = map_transform(site_map, tracking) if tracking else (identity, (site_map or {}).get("coordinate_mode") or "aerial_pixels")
+    meters_per_pixel = site_map.get("meters_per_pixel") if site_map else None
+
+    image_detections = []
+    img_path = (survey or {}).get("image_path") or (site_map or {}).get("image_path")
+    if img_path and Path(img_path).exists():
+        try:
+            from services.object_detector import detect_image_objects
+
+            image_detections = detect_image_objects(img_path, conf=0.20)
+        except Exception:
+            image_detections = []
+
+    map_w = (survey or {}).get("width") or (site_map or {}).get("width")
+    map_h = (survey or {}).get("height") or (site_map or {}).get("height")
+
+    result = build_ai_survey(
+        tracks,
+        routes,
+        zones,
+        transform,
+        proximity,
+        pins=pins,
+        meters_per_pixel=meters_per_pixel,
+        survey_changes=survey_changes,
+        map_width=map_w,
+        map_height=map_h,
+        image_detections=[] if tracks else image_detections,
+    )
+    result["coordinate_mode"] = coord_mode
+    result["meters_per_pixel"] = meters_per_pixel
+    result["video_id"] = video["id"] if video else None
+    result["video_name"] = video["original_name"] if video else None
+    result["tracking_width"] = tracking.get("width") if tracking else None
+    result["tracking_height"] = tracking.get("height") if tracking else None
+    result["tracks"] = tracks
+    result["image_detections"] = image_detections
+    return jsonify(result)
 
 
 @api.get("/sites/<int:site_id>/surveys")

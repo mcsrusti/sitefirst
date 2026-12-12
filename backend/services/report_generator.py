@@ -21,6 +21,13 @@ CELL_STYLE = ParagraphStyle(name="Cell", fontName="Helvetica", fontSize=8, leadi
 HEAD_STYLE = ParagraphStyle(name="CellHead", fontName="Helvetica-Bold", fontSize=8, leading=10, textColor=colors.white)
 
 
+DECISION_LABELS = {
+    "hold": "Hold entry",
+    "ground_verification": "Request further inspection",
+    "proceed": "Approve entry after required checks",
+}
+
+
 def _esc(value) -> str:
     if value in (None, ""):
         return "—"
@@ -85,7 +92,7 @@ def build_inspection_pdf(bundle: dict) -> bytes:
         ["Entry point", (decision_obj or {}).get("entrance") or inspection.get("entrance") or "Not assigned",
          "Destination", inspection.get("destination") or "Not specified"],
         ["Preferred route", bundle.get("route_name") or (decision_obj or {}).get("route_id") or "Not selected",
-         "Supervisor decision", (decision_obj or {}).get("decision") or "Pending"],
+         "Supervisor decision", DECISION_LABELS.get((decision_obj or {}).get("decision"), (decision_obj or {}).get("decision") or "Pending")],
         ["Open hazard reviews", len(open_hazards),
          "Pending ground checks", len(pending_checks)],
     ]
@@ -153,15 +160,18 @@ def build_inspection_pdf(bundle: dict) -> bytes:
     comparison = bundle.get("comparison")
     if comparison:
         parsed = comparison["results"] if isinstance(comparison["results"], dict) else json.loads(comparison["results"])
-        route_rows = [["Route", "Vehicle crossings", "Pedestrian conflicts", "Warning overlap (s)", "Restricted zones"]]
+        route_rows = [["Route", "Distance", "Blockage", "Vehicle crossings", "Machinery overlap (s)", "Restricted zones", "Unverified", "Recommendation"]]
         for route in parsed.get("routes") or []:
             route_rows.append(
                 [
                     route["route_name"],
+                    route.get("distance_display") or (f"{route['route_length_px']} px" if route.get("route_length_px") is not None else "—"),
+                    route.get("blockage_status") or ("Blocked" if route.get("blockage_count") else "Clear"),
                     route["observed_vehicle_crossings"],
-                    route["potential_pedestrian_conflicts"],
                     route["warning_area_overlap_seconds"],
                     route["restricted_zones_intersected"],
+                    route.get("unverified_portions", len(route.get("sections_requiring_verification") or [])),
+                    (route.get("ai_recommendation") or {}).get("label") or "—",
                 ]
             )
         story.append(_table(route_rows))
@@ -211,7 +221,7 @@ def build_inspection_pdf(bundle: dict) -> bytes:
         for dec in decisions:
             dec_rows.append(
                 [
-                    dec["decision"],
+                    DECISION_LABELS.get(dec["decision"], dec["decision"]),
                     dec.get("supervisor_name") or "—",
                     dec.get("route_name") or bundle.get("route_name") or dec.get("route_id") or "—",
                     dec.get("video_name") or video.get("original_name") or "—",
@@ -283,7 +293,7 @@ def build_handover_pdf(handover: dict) -> bytes:
             [
                 ["Work area", handover.get("work_area") or "—", "Selected entrance", handover.get("selected_entrance") or "—"],
                 ["Selected route", handover.get("selected_route") or "—", "Destination", handover.get("destination") or "—"],
-                ["Latest decision", dec.get("decision") or "Pending", "Supervisor", dec.get("supervisor_name") or "—"],
+                ["Latest decision", DECISION_LABELS.get(dec.get("decision"), dec.get("decision") or "Pending"), "Supervisor", dec.get("supervisor_name") or "—"],
                 ["Footage used", video.get("original_name") or "—", "Map version", handover.get("map_version") or "—"],
             ]
         ),

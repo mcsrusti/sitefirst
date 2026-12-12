@@ -159,6 +159,11 @@ export default function InspectionDetail() {
   const latestComparison = inspection.comparisons?.[0]?.results || null;
   const decisions = inspection.decisions || (inspection.decision ? [inspection.decision] : []);
   const reopenedChanges = (inspection.survey_changes || []).filter((c) => c.status === "reopened_review");
+  const verifiedChecks = (inspection.checks || []).filter((c) => c.status === "verified");
+  const pendingChecks = (inspection.checks || []).filter((c) => c.status === "pending");
+  const failedChecks = (inspection.checks || []).filter((c) => c.status === "failed");
+  const openActions = (inspection.actions || []).filter((a) => a.status === "open");
+  const doneActions = (inspection.actions || []).filter((a) => a.status === "done");
 
   return (
     <div>
@@ -210,7 +215,7 @@ export default function InspectionDetail() {
         <section className="card mb-4 p-4">
           <div className="mb-2 flex items-center justify-between">
             <h2 className="font-semibold">Potential conflicts &amp; zone events ({openHazards.length} open)</h2>
-            <span className="text-xs text-slate-500">Open items must be confirmed or dismissed before choosing &ldquo;Proceed after review&rdquo;.</span>
+            <span className="text-xs text-slate-500">Open items must be confirmed or dismissed before choosing &ldquo;Approve entry after required checks&rdquo;.</span>
           </div>
           <div className="table-wrap max-h-60 overflow-auto">
             <table className="data">
@@ -281,10 +286,13 @@ export default function InspectionDetail() {
             <thead>
               <tr>
                 <th>Route</th>
+                <th>Distance</th>
+                <th>Blockage</th>
                 <th>Vehicle crossings</th>
-                <th>Pedestrian conflicts</th>
-                <th>Warning overlap (s)</th>
+                <th>Machinery overlap (s)</th>
                 <th>Restricted zones</th>
+                <th>Unverified portions</th>
+                <th>Recommendation</th>
               </tr>
             </thead>
             <tbody>
@@ -292,12 +300,33 @@ export default function InspectionDetail() {
                 <tr key={r.route_id}>
                   <td>
                     {r.route_name}{" "}
-                    {latestComparison.recommendation?.recommended_route_id === r.route_id && <Badge tone="green">Recommended</Badge>}
+                    {latestComparison.recommendation?.recommended_route_id === r.route_id && <Badge tone="green">Suggested</Badge>}
+                  </td>
+                  <td>{r.distance_display || (r.route_length_px != null ? `${r.route_length_px} px` : "—")}</td>
+                  <td>
+                    <Badge tone={r.blockage_count ? "rose" : "green"}>{r.blockage_status || "Clear"}</Badge>
                   </td>
                   <td>{r.observed_vehicle_crossings}</td>
-                  <td>{r.potential_pedestrian_conflicts}</td>
                   <td>{r.warning_area_overlap_seconds}</td>
                   <td>{r.restricted_zones_intersected}</td>
+                  <td>{r.unverified_portions ?? r.sections_requiring_verification?.length ?? 0}</td>
+                  <td>
+                    {r.ai_recommendation ? (
+                      <Badge
+                        tone={
+                          r.ai_recommendation.status === "avoid"
+                            ? "rose"
+                            : r.ai_recommendation.status === "verify_before_approval"
+                              ? "amber"
+                              : "green"
+                        }
+                      >
+                        {r.ai_recommendation.label}
+                      </Badge>
+                    ) : (
+                      "—"
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -530,15 +559,66 @@ export default function InspectionDetail() {
       </section>
 
       <form className="card mt-4 space-y-3 p-4" onSubmit={saveDecision}>
-        <h2 className="font-semibold">Supervisor decision</h2>
+        <div>
+          <h2 className="font-semibold">Pre-entry approval</h2>
+          <p className="mt-0.5 text-xs text-slate-500">
+            After completing the inspection, review the job summary below and record the supervisor decision.
+          </p>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+          <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">Job summary</div>
+          <div className="grid gap-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-lg bg-white p-2.5">
+              <div className="text-slate-500">Work area &amp; path</div>
+              <div className="mt-0.5 font-semibold text-navy-900">{inspection.work_area || "Not set"}</div>
+              <div className="text-slate-600">{inspection.entrance || "—"} → {inspection.destination || "—"}</div>
+            </div>
+            <div className="rounded-lg bg-white p-2.5">
+              <div className="text-slate-500">AI Route Suggestion</div>
+              {latestComparison?.recommendation ? (
+                <>
+                  <div className="mt-0.5 font-semibold text-navy-900">
+                    {latestComparison.recommendation.recommended_route_name} ({latestComparison.recommendation.distance_display || "—"})
+                  </div>
+                  <div className={latestComparison.recommendation.blockage_count ? "text-rose-700" : "text-mint-500"}>
+                    {latestComparison.recommendation.blockage_status || "Clear"} · {latestComparison.recommendation.recommended_action || "Verify before approval"}
+                  </div>
+                </>
+              ) : (
+                <div className="mt-0.5 text-slate-500">No linked route comparison yet</div>
+              )}
+            </div>
+            <div className="rounded-lg bg-white p-2.5">
+              <div className="text-slate-500">Hazards &amp; findings</div>
+              <div className="mt-0.5 font-semibold text-navy-900">
+                {openHazards.length} open hazard(s) · {(inspection.findings || []).length} finding(s)
+              </div>
+              <div className="text-slate-600">
+                {openHazards.length ? "Resolve open hazards before approving entry" : "No open hazards blocking approval"}
+              </div>
+            </div>
+            <div className="rounded-lg bg-white p-2.5">
+              <div className="text-slate-500">Checks &amp; corrective actions</div>
+              <div className="mt-0.5 font-semibold text-navy-900">
+                Checks: {verifiedChecks.length} verified / {pendingChecks.length} pending
+                {failedChecks.length ? ` / ${failedChecks.length} failed` : ""}
+              </div>
+              <div className="text-slate-600">
+                Actions: {doneActions.length} closed / {openActions.length} open
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
           AI analysis is decision support only. Final site entry approval requires supervisor verification. Do not treat a detection as an automatic approval.
         </div>
         <div className="grid gap-2 md:grid-cols-3">
           {[
-            ["hold", "Hold the job"],
-            ["ground_verification", "Request ground verification"],
-            ["proceed", "Proceed after review"],
+            ["hold", "Hold entry"],
+            ["ground_verification", "Request further inspection"],
+            ["proceed", "Approve entry after required checks"],
           ].map(([value, label]) => (
             <label
               key={value}

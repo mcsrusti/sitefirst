@@ -212,6 +212,12 @@ CREATE TABLE IF NOT EXISTS routes (
     destination TEXT NOT NULL DEFAULT '',
     points TEXT NOT NULL,
     width REAL NOT NULL DEFAULT 24,
+    route_type TEXT NOT NULL DEFAULT 'pedestrian',
+    source TEXT NOT NULL DEFAULT 'surveyor',
+    approval_status TEXT NOT NULL DEFAULT 'pending',
+    approved_by TEXT NOT NULL DEFAULT '',
+    approval_notes TEXT NOT NULL DEFAULT '',
+    approved_at TEXT,
     created_at TEXT NOT NULL
 );
 

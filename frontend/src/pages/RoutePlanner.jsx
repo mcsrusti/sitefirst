@@ -25,6 +25,7 @@ export default function RoutePlanner() {
   const [result, setResult] = useState(null);
   const [highlightSeg, setHighlightSeg] = useState(null);
   const [drawing, setDrawing] = useState(false);
+  const [metersPerPixel, setMetersPerPixel] = useState("");
   const navigate = useNavigate();
 
   const load = useCallback(async () => {
@@ -37,6 +38,7 @@ export default function RoutePlanner() {
       api(`/api/inspections?site_id=${siteId}`),
     ]);
     setSiteMap(mapData.map);
+    setMetersPerPixel(mapData.map?.meters_per_pixel != null ? String(mapData.map.meters_per_pixel) : "");
     setRoutes(routeData.routes);
     setSelected((curr) => {
       const valid = curr.filter((id) => routeData.routes.some((r) => r.id === id));
@@ -114,6 +116,23 @@ export default function RoutePlanner() {
     }
   }
 
+  async function saveScale() {
+    try {
+      const data = await apiJson(`/api/sites/${siteId}/map/scale`, "PUT", {
+        meters_per_pixel: metersPerPixel.trim() === "" ? null : Number(metersPerPixel),
+      });
+      setSiteMap(data.map);
+      toast(
+        data.map?.meters_per_pixel
+          ? `Scale saved (${data.map.meters_per_pixel} m/px). Re-run Compare to update metre distances.`
+          : "Scale cleared; distances will display in map pixels.",
+        "success"
+      );
+    } catch (error) {
+      toast(error.message, "error");
+    }
+  }
+
   const markers = [];
   for (const route of result?.routes || []) {
     for (const hit of route.crossings || []) {
@@ -133,9 +152,57 @@ export default function RoutePlanner() {
         color: "#D97706",
       });
     }
+    for (const blk of route.blockages || []) {
+      if (blk.x != null && blk.y != null) {
+        markers.push({
+          x: blk.x,
+          y: blk.y,
+          kind: "blockage",
+          label: `Blocked: ${blk.label}`,
+          explanation: blk.reason,
+          color: "#0F172A",
+        });
+      }
+    }
   }
   const showTracks = siteMap?.coordinate_mode === "video_pixels" || siteMap?.homography;
   const entranceOptions = pins.filter((p) => ["entrance", "exit", "label"].includes(p.pin_type)).map((p) => p.label);
+  const draftPx = draft.reduce((sum, pt, idx) => {
+    if (idx === 0) return 0;
+    const prev = draft[idx - 1];
+    return sum + Math.hypot(pt[0] - prev[0], pt[1] - prev[1]);
+  }, 0);
+  const activeScale = siteMap?.meters_per_pixel ? Number(siteMap.meters_per_pixel) : null;
+
+  function routeDistanceText(route) {
+    let px = 0;
+    const pts = route.points || [];
+    for (let i = 1; i < pts.length; i += 1) {
+      px += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+    }
+    if (activeScale && activeScale > 0) {
+      return `${(px * activeScale).toFixed(1)} m (${Math.round(px)} px)`;
+    }
+    return `${Math.round(px)} px`;
+  }
+
+  function recTone(status) {
+    if (status === "avoid") return "rose";
+    if (status === "verify_before_approval") return "amber";
+    return "green";
+  }
+
+  const recRouteObj = result?.recommendation?.recommended_route_id
+    ? routes.find((r) => r.id === result.recommendation.recommended_route_id)
+    : null;
+  const suggestedOverlay =
+    recRouteObj?.points?.length >= 2
+      ? {
+          points: recRouteObj.points,
+          startLabel: `START: ${result.recommendation.entrance || recRouteObj.name}`,
+          endLabel: `END: ${result.recommendation.destination || "Destination"}`,
+        }
+      : null;
 
   return (
     <div>
@@ -262,6 +329,26 @@ export default function RoutePlanner() {
               <button className="btn-navy" disabled={!routes.length || (!tracking && !videoId)} onClick={compare}>
                 Compare selected ({selected.length || routes.length})
               </button>
+              <div className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1">
+                <span className="text-xs font-medium text-slate-600">Scale (m/px)</span>
+                <input
+                  className="field w-24 py-1 text-xs"
+                  type="number"
+                  step="0.01"
+                  min="0.001"
+                  placeholder="e.g. 0.25"
+                  value={metersPerPixel}
+                  onChange={(e) => setMetersPerPixel(e.target.value)}
+                />
+                <button type="button" className="btn-ghost py-1 text-xs" onClick={saveScale}>
+                  Apply scale
+                </button>
+              </div>
+              {draft.length >= 2 && (
+                <span className="text-xs font-medium text-mint-500">
+                  Draft distance: {activeScale ? `${(draftPx * activeScale).toFixed(1)} m` : `${Math.round(draftPx)} px`}
+                </span>
+              )}
               {highlightSeg && (
                 <button className="btn-ghost" onClick={() => setHighlightSeg(null)}>
                   Clear section highlight
@@ -280,6 +367,7 @@ export default function RoutePlanner() {
             draft={draft}
             markers={markers}
             highlightSegment={highlightSeg}
+            suggestedRoute={suggestedOverlay}
             showCorridor
             tool={drawing ? "draw" : "pan"}
             onImageClick={(point) => drawing && setDraft((current) => [...current, point])}
@@ -312,7 +400,7 @@ export default function RoutePlanner() {
                 </label>
                 <p className="text-xs text-slate-500">
                   {route.entrance || route.destination ? `${route.entrance || "?"} → ${route.destination || "?"} · ` : ""}
-                  {route.points.length} points · width {route.width}px
+                  Distance: {routeDistanceText(route)} · {route.points.length} points · width {route.width}px
                 </p>
                 <div className="mt-2 flex gap-2">
                   <button
@@ -355,9 +443,29 @@ export default function RoutePlanner() {
                     <div className="text-sm font-bold text-navy-900">
                       {result.recommendation.summary}
                     </div>
-                    <Badge tone={result.recommendation.requires_verification ? "amber" : "green"}>
-                      {result.recommendation.requires_verification ? "Recommended · Verify on site" : "Best route to move"}
+                    <Badge tone={result.recommendation.blockage_count ? "rose" : result.recommendation.requires_verification ? "amber" : "green"}>
+                      {result.recommendation.recommended_action || (result.recommendation.requires_verification ? "Verify before approval" : "Best route to move")}
                     </Badge>
+                  </div>
+                  <div className="mt-2 grid gap-2 sm:grid-cols-4">
+                    <div className="rounded-xl bg-white/85 px-3 py-2 text-xs">
+                      <div className="text-slate-500">Suggested route</div>
+                      <div className="font-bold text-navy-900">{result.recommendation.recommended_route_name}</div>
+                    </div>
+                    <div className="rounded-xl bg-white/85 px-3 py-2 text-xs">
+                      <div className="text-slate-500">Distance</div>
+                      <div className="font-bold text-navy-900">{result.recommendation.distance_display}</div>
+                    </div>
+                    <div className="rounded-xl bg-white/85 px-3 py-2 text-xs">
+                      <div className="text-slate-500">Blockage</div>
+                      <div className={`font-bold ${result.recommendation.blockage_count ? "text-rose-700" : "text-mint-500"}`}>
+                        {result.recommendation.blockage_status}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-white/85 px-3 py-2 text-xs">
+                      <div className="text-slate-500">AI Suggestion</div>
+                      <div className="font-bold text-navy-900">{result.recommendation.recommended_action}</div>
+                    </div>
                   </div>
                   <ul className="mt-2 flex flex-wrap gap-2 text-xs text-navy-900">
                     {(result.recommendation.reasons || []).map((reason, i) => (
@@ -369,51 +477,125 @@ export default function RoutePlanner() {
                   <p className="mt-2 text-xs text-slate-600">{result.recommendation.note}</p>
                 </div>
               )}
-              <table className="data">
-                <thead>
-                  <tr>
-                    <th>Route</th>
-                    <th>Path</th>
-                    <th>Vehicle crossings</th>
-                    <th>Pedestrian conflicts</th>
-                    <th>Warning overlap (s)</th>
-                    <th>Restricted zones</th>
-                    <th>Verification items</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {result.routes.map((route) => {
-                    const isBest = result.recommendation?.recommended_route_id === route.route_id;
-                    return (
-                      <tr key={route.route_id} className={isBest ? "bg-mint-100/40" : ""}>
-                        <td className="font-medium">
-                          {route.route_name}{" "}
-                          {isBest && <Badge tone="green">Recommended</Badge>}
+
+              <div>
+                <h3 className="mb-2 text-sm font-semibold text-navy-900">Route parameter comparison</h3>
+                <table className="data">
+                  <thead>
+                    <tr>
+                      <th>Parameter</th>
+                      {result.routes.map((route) => {
+                        const isBest = result.recommendation?.recommended_route_id === route.route_id;
+                        return (
+                          <th key={route.route_id}>
+                            {route.route_name}{" "}
+                            {isBest && <Badge tone="green">Suggested</Badge>}
+                          </th>
+                        );
+                      })}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td className="font-medium">Path</td>
+                      {result.routes.map((route) => (
+                        <td key={route.route_id}>
+                          {route.entrance || route.destination ? `${route.entrance || "—"} → ${route.destination || "—"}` : "—"}
                         </td>
-                        <td>{route.entrance || route.destination ? `${route.entrance || "—"} → ${route.destination || "—"}` : "—"}</td>
-                        <td>{route.observed_vehicle_crossings}</td>
-                        <td>{route.potential_pedestrian_conflicts}</td>
-                        <td>{route.warning_area_overlap_seconds}</td>
-                        <td>{route.restricted_zones_intersected}</td>
-                        <td>{route.sections_requiring_verification?.length || 0}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td className="font-medium">Distance</td>
+                      {result.routes.map((route) => (
+                        <td key={route.route_id} className="font-medium">
+                          {route.distance_display || `${route.route_length_px} px`}
+                        </td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td className="font-medium">Blockage</td>
+                      {result.routes.map((route) => (
+                        <td key={route.route_id}>
+                          <Badge tone={route.blockage_count ? "rose" : "green"}>
+                            {route.blockage_status || "Clear"}
+                          </Badge>
+                        </td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td className="font-medium">Vehicle crossings</td>
+                      {result.routes.map((route) => (
+                        <td key={route.route_id}>{route.observed_vehicle_crossings}</td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td className="font-medium">Machinery / warning overlap</td>
+                      {result.routes.map((route) => (
+                        <td key={route.route_id}>{route.warning_area_overlap_seconds} seconds</td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td className="font-medium">Pedestrian conflicts</td>
+                      {result.routes.map((route) => (
+                        <td key={route.route_id}>{route.potential_pedestrian_conflicts}</td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td className="font-medium">Restricted-zone intersections</td>
+                      {result.routes.map((route) => (
+                        <td key={route.route_id}>{route.restricted_zones_intersected}</td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td className="font-medium">Unverified portions</td>
+                      {result.routes.map((route) => (
+                        <td key={route.route_id}>{route.unverified_portions ?? route.sections_requiring_verification?.length ?? 0}</td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td className="font-medium">Recommendation</td>
+                      {result.routes.map((route) => (
+                        <td key={route.route_id}>
+                          <Badge tone={recTone(route.ai_recommendation?.status)}>
+                            {route.ai_recommendation?.label || "Verify before approval"}
+                          </Badge>
+                        </td>
+                      ))}
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
 
               <div className="grid gap-3 md:grid-cols-2">
                 {result.routes.map((route) => (
                   <div key={route.route_id} className="rounded-xl bg-slate-50 p-3 text-xs">
-                    <div className="font-semibold text-navy-900">{route.route_name} — sections requiring verification</div>
+                    <div className="font-semibold text-navy-900">
+                      {route.route_name} — blockage &amp; verification details
+                    </div>
+                    {route.blockages?.length > 0 && (
+                      <ul className="mt-1.5 list-disc space-y-1 pl-4 text-rose-700">
+                        {route.blockages.map((blk, idx) => (
+                          <li key={`blk-${idx}`}>
+                            <strong>Blockage:</strong> {blk.reason}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
                     {route.sections_requiring_verification?.length ? (
-                      <ul className="mt-1 list-disc pl-4 space-y-1 text-slate-700">
+                      <ul className="mt-1.5 list-disc space-y-1 pl-4 text-slate-700">
                         {route.sections_requiring_verification.map((sec, idx) => (
                           <li key={idx}>{sec.reason}</li>
                         ))}
                       </ul>
                     ) : (
-                      <p className="mt-1 text-slate-500">No zone intersections or crossings flagged on this route.</p>
+                      !route.blockages?.length && (
+                        <p className="mt-1 text-slate-500">No blockages, zone intersections, or crossings flagged on this route.</p>
+                      )
+                    )}
+                    {route.ai_recommendation?.reason && (
+                      <p className="mt-2 rounded-lg bg-white px-2 py-1 text-slate-600">
+                        <strong>AI note:</strong> {route.ai_recommendation.reason}
+                      </p>
                     )}
                   </div>
                 ))}

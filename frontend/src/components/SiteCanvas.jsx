@@ -39,10 +39,13 @@ export default function SiteCanvas({
   trackDimensions = null,
   pins = [],
   markers = [],
+  imageDetections = [],
   draft = [],
   tool = "pan",
   highlightTrack = null,
   highlightSegment = null,
+  suggestedRoute = null,
+  suggestedRoutes = [],
   showCorridor = false,
   onImageClick,
   onMarkerClick,
@@ -162,6 +165,80 @@ export default function SiteCanvas({
       }
     }
 
+    const allSuggested = [...(suggestedRoutes || [])];
+    if (suggestedRoute?.points?.length >= 2) {
+      allSuggested.push({ ...suggestedRoute, primary: true, route_type: suggestedRoute.route_type || "truck" });
+    }
+    if (allSuggested.length > 0) {
+      allSuggested.forEach((sr, srIdx) => {
+        const spts = sr.points || [];
+        if (spts.length < 2) return;
+        const isPed = sr.route_type === "pedestrian";
+        const color = isPed ? "#0284C7" : "#059669";
+        const glow = isPed ? "rgba(2, 132, 199, 0.16)" : "rgba(16, 185, 129, 0.22)";
+        const isPrimary = sr.primary || srIdx === 0;
+        ctx.save();
+        ctx.beginPath();
+        spts.forEach((p, i) => (i === 0 ? ctx.moveTo(p[0], p[1]) : ctx.lineTo(p[0], p[1])));
+        ctx.strokeStyle = glow;
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.lineWidth = (isPrimary ? 20 : 12) / Math.max(view.scale, 0.35);
+        ctx.stroke();
+
+        ctx.beginPath();
+        spts.forEach((p, i) => (i === 0 ? ctx.moveTo(p[0], p[1]) : ctx.lineTo(p[0], p[1])));
+        ctx.strokeStyle = color;
+        ctx.globalAlpha = isPrimary ? 1 : 0.72;
+        ctx.setLineDash([10 / view.scale, 6 / view.scale]);
+        ctx.lineWidth = (isPrimary ? 4 : 2.5) / Math.max(view.scale, 0.35);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        for (let i = 0; i < spts.length - 1; i += 1) {
+          const [x1, y1] = spts[i];
+          const [x2, y2] = spts[i + 1];
+          const segLen = Math.hypot(x2 - x1, y2 - y1);
+          if (segLen < 12) continue;
+          const angle = Math.atan2(y2 - y1, x2 - x1);
+          const mx = (x1 + x2) / 2;
+          const my = (y1 + y2) / 2;
+          const head = (isPrimary ? 10 : 7) / Math.max(view.scale, 0.35);
+          ctx.beginPath();
+          ctx.moveTo(mx + Math.cos(angle) * head, my + Math.sin(angle) * head);
+          ctx.lineTo(mx + Math.cos(angle + 2.45) * head, my + Math.sin(angle + 2.45) * head);
+          ctx.lineTo(mx + Math.cos(angle - 2.45) * head, my + Math.sin(angle - 2.45) * head);
+          ctx.closePath();
+          ctx.fillStyle = color;
+          ctx.fill();
+        }
+
+        const drawEndpoint = (pt, text, fill) => {
+          const r = 6 / view.scale;
+          ctx.beginPath();
+          ctx.arc(pt[0], pt[1], r, 0, Math.PI * 2);
+          ctx.fillStyle = fill;
+          ctx.fill();
+          ctx.strokeStyle = "#fff";
+          ctx.lineWidth = 1.8 / view.scale;
+          ctx.stroke();
+          ctx.font = `bold ${10.5 / view.scale}px sans-serif`;
+          const padX = 5 / view.scale;
+          const boxW = ctx.measureText(text).width + padX * 2;
+          const boxH = 15 / view.scale;
+          const bx = pt[0] + 8 / view.scale;
+          const by = pt[1] - boxH / 2;
+          ctx.fillStyle = fill;
+          ctx.fillRect(bx, by, boxW, boxH);
+          ctx.fillStyle = "#fff";
+          ctx.fillText(text, bx + padX, by + 11 / view.scale);
+        };
+        if (sr.startLabel) drawEndpoint(spts[0], sr.startLabel, color);
+        if (sr.endLabel) drawEndpoint(spts[spts.length - 1], sr.endLabel, "#0B1F3A");
+        ctx.restore();
+      });
+    }
+
     for (const track of tracks) {
       const pts = (track.points || [])
         .map((p) => mapPoint(siteMap, p.cx, p.cy, trackDimensions?.w || 0, trackDimensions?.h || 0))
@@ -205,6 +282,29 @@ export default function SiteCanvas({
       }
     }
 
+    for (const det of imageDetections || []) {
+      const wBox = (det.x2 || 0) - (det.x1 || 0);
+      const hBox = (det.y2 || 0) - (det.y1 || 0);
+      if (wBox <= 1 || hBox <= 1) continue;
+      const isPerson = det.class_name === "person";
+      const boxColor = isPerson ? "#0284C7" : "#D97706";
+      ctx.save();
+      ctx.strokeStyle = boxColor;
+      ctx.lineWidth = 2.5 / view.scale;
+      ctx.strokeRect(det.x1, det.y1, wBox, hBox);
+      const confTxt = det.confidence != null ? ` ${Math.round(det.confidence * 100)}%` : "";
+      const lbl = `${det.class_name}${confTxt}`;
+      ctx.font = `bold ${11 / view.scale}px sans-serif`;
+      const pad = 4 / view.scale;
+      const tw = ctx.measureText(lbl).width + pad * 2;
+      const th = 15 / view.scale;
+      ctx.fillStyle = boxColor;
+      ctx.fillRect(det.x1, Math.max(0, det.y1 - th), tw, th);
+      ctx.fillStyle = "#fff";
+      ctx.fillText(lbl, det.x1 + pad, Math.max(11 / view.scale, det.y1 - 4 / view.scale));
+      ctx.restore();
+    }
+
     if (draft.length) {
       ctx.beginPath();
       draft.forEach((p, i) => (i === 0 ? ctx.moveTo(p[0], p[1]) : ctx.lineTo(p[0], p[1])));
@@ -224,7 +324,7 @@ export default function SiteCanvas({
       });
     }
     ctx.restore();
-  }, [image, siteMap, zones, routes, tracks, trackDimensions, pins, markers, draft, view, natural, highlightTrack, highlightSegment, showCorridor]);
+  }, [image, siteMap, zones, routes, tracks, trackDimensions, pins, markers, imageDetections, draft, view, natural, highlightTrack, highlightSegment, suggestedRoute, suggestedRoutes, showCorridor]);
 
   function toWorld(event) {
     const rect = canvasRef.current.getBoundingClientRect();
@@ -324,6 +424,16 @@ export default function SiteCanvas({
         <span className="flex items-center gap-1"><span className="h-2 w-3 bg-[#C2410C]" /> Vehicle path</span>
         <span className="flex items-center gap-1"><span className="h-2 w-3 bg-[#1F8A70]" /> Pedestrian path</span>
         <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-full bg-[#BE123C]" /> Conflict / Hazard</span>
+        {(suggestedRoute?.points?.length >= 2 || suggestedRoutes?.length > 0) && (
+          <>
+            <span className="flex items-center gap-1 font-semibold text-emerald-700">
+              <span className="h-2 w-3 bg-[#059669]" /> AI truck route
+            </span>
+            <span className="flex items-center gap-1 font-semibold text-sky-700">
+              <span className="h-2 w-3 bg-[#0284C7]" /> AI people route
+            </span>
+          </>
+        )}
       </div>
       <div className="absolute bottom-3 right-3 rounded-lg bg-white/90 px-2 py-1 text-xs text-slate-600">
         {siteMap?.coordinate_mode === "video_pixels"

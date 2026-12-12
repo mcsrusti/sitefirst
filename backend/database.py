@@ -59,6 +59,18 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE routes ADD COLUMN entrance TEXT NOT NULL DEFAULT ''")
     if "destination" not in route_cols:
         conn.execute("ALTER TABLE routes ADD COLUMN destination TEXT NOT NULL DEFAULT ''")
+    if "route_type" not in route_cols:
+        conn.execute("ALTER TABLE routes ADD COLUMN route_type TEXT NOT NULL DEFAULT 'pedestrian'")
+    if "source" not in route_cols:
+        conn.execute("ALTER TABLE routes ADD COLUMN source TEXT NOT NULL DEFAULT 'surveyor'")
+    if "approval_status" not in route_cols:
+        conn.execute("ALTER TABLE routes ADD COLUMN approval_status TEXT NOT NULL DEFAULT 'pending'")
+    if "approved_by" not in route_cols:
+        conn.execute("ALTER TABLE routes ADD COLUMN approved_by TEXT NOT NULL DEFAULT ''")
+    if "approval_notes" not in route_cols:
+        conn.execute("ALTER TABLE routes ADD COLUMN approval_notes TEXT NOT NULL DEFAULT ''")
+    if "approved_at" not in route_cols:
+        conn.execute("ALTER TABLE routes ADD COLUMN approved_at TEXT")
 
     video_cols = cols("videos")
     if "source" not in video_cols:

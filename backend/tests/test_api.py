@@ -337,3 +337,249 @@ def test_zone_route_and_pdf(client):
         },
     )
     assert decision.status_code == 201
+
+
+def test_map_scale_and_route_distance_blockage_api(client, tmp_path):
+    import json
+    from PIL import Image
+    from database import db
+
+    site_id = client.get("/api/sites").get_json()["sites"][0]["id"]
+    vid = client.post(
+        "/api/videos",
+        data={"site_id": site_id, "file": (io.BytesIO(_video_bytes()), "clip.avi")},
+        content_type="multipart/form-data",
+    ).get_json()["id"]
+
+    buf = io.BytesIO()
+    Image.new("RGB", (400, 300), (40, 60, 80)).save(buf, format="PNG")
+    buf.seek(0)
+    client.post(f"/api/sites/{site_id}/map", data={"file": (buf, "aerial.png")}, content_type="multipart/form-data")
+    scale = client.put(f"/api/sites/{site_id}/map/scale", json={"meters_per_pixel": 0.5})
+    assert scale.status_code == 200
+    assert scale.get_json()["map"]["meters_per_pixel"] == 0.5
+
+    track_file = tmp_path / "tracking_scale.json"
+    track_file.write_text(
+        json.dumps({"video_id": vid, "job_id": 2, "width": 320, "height": 240, "tracks": [], "events": []}),
+        encoding="utf-8",
+    )
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO jobs (id, video_id, status, progress, tracking_path, created_at) VALUES (2, ?, 'completed', 100, ?, '2026-01-01T00:00:00+00:00')",
+            (vid, str(track_file)),
+        )
+        conn.execute("UPDATE videos SET status = 'analysed', latest_job_id = 2 WHERE id = ?", (vid,))
+
+    client.post(
+        f"/api/sites/{site_id}/zones",
+        json={"name": "Blocked West", "zone_type": "blocked_entrance", "polygon": [[0, 0], [40, 0], [40, 40], [0, 40]]},
+    )
+    r1 = client.post(
+        f"/api/sites/{site_id}/routes",
+        json={"name": "Route A", "points": [[10, 10], [210, 10]], "width": 20},
+    ).get_json()["id"]
+    r2 = client.post(
+        f"/api/sites/{site_id}/routes",
+        json={"name": "Route B", "points": [[100, 150], [300, 150]], "width": 20},
+    ).get_json()["id"]
+
+    comp = client.post("/api/routes/compare", json={"site_id": site_id, "video_id": vid, "route_ids": [r1, r2]})
+    assert comp.status_code == 200, comp.get_json()
+    res = comp.get_json()["results"]
+    by_name = {r["route_name"]: r for r in res["routes"]}
+    assert by_name["Route A"]["distance_m"] == 100.0
+    assert by_name["Route A"]["blockage_count"] >= 1
+    assert by_name["Route A"]["ai_recommendation"]["label"] == "Avoid"
+    assert by_name["Route B"]["blockage_count"] == 0
+    assert res["recommendation"]["recommended_route_name"] == "Route B"
+
+
+def test_photogrammetry_reconstruct_and_stages(client):
+    site_id = client.get("/api/sites").get_json()["sites"][0]["id"]
+    rng = np.random.default_rng(42)
+    base = np.zeros((240, 360, 3), dtype=np.uint8)
+    base[:, :] = (35, 45, 55)
+    for _ in range(180):
+        cx = int(rng.integers(20, 340))
+        cy = int(rng.integers(20, 220))
+        rad = int(rng.integers(4, 14))
+        color = tuple(int(c) for c in rng.integers(60, 255, size=3))
+        cv2.circle(base, (cx, cy), rad, color, -1)
+        cv2.rectangle(base, (max(0, cx - rad), max(0, cy - rad)), (min(359, cx + rad), min(239, cy + rad)), (255, 255, 255), 1)
+
+    # Create shifted/perspectively warped overlapping second view for genuine SIFT + EssentialMat triangulation
+    src_pts = np.float32([[0, 0], [359, 0], [359, 239], [0, 239]])
+    dst_pts = np.float32([[24, 6], [355, 14], [348, 234], [18, 228]])
+    M = cv2.getPerspectiveTransform(src_pts, dst_pts)
+    view2 = cv2.warpPerspective(base, M, (360, 240))
+
+    _, buf1 = cv2.imencode(".jpg", base)
+    _, buf2 = cv2.imencode(".jpg", view2)
+
+    resp = client.post(
+        f"/api/sites/{site_id}/reconstruct",
+        data={
+            "files": [
+                (io.BytesIO(buf1.tobytes()), "view1.jpg"),
+                (io.BytesIO(buf2.tobytes()), "view2.jpg"),
+            ]
+        },
+        content_type="multipart/form-data",
+    )
+    assert resp.status_code == 201, resp.get_json()
+    body = resp.get_json()
+    recon = body["reconstruction"]
+    assert recon["steps"]["sfm"]["sparse_point_count"] >= 6
+    assert recon["steps"]["mvs"]["dense_point_count"] >= 20
+    assert recon["steps"]["mesh"]["triangle_count"] >= 1
+    assert recon["steps"]["texture"]["textured"] is True
+
+    get_recon = client.get(f"/api/sites/{site_id}/reconstruction")
+    assert get_recon.status_code == 200
+    assert get_recon.get_json()["reconstruction"]["views_used"] == 2
+
+    tex = client.get(f"/api/sites/{site_id}/reconstruction/texture")
+    assert tex.status_code == 200
+    assert tex.mimetype == "image/jpeg"
+
+    obj = client.get(f"/api/sites/{site_id}/model")
+    assert obj.status_code == 200
+    assert b"SITEFIRST Photogrammetry" in obj.data
+
+
+def test_ai_survey_truck_and_free_path_guidance(client, tmp_path):
+    import json
+    from PIL import Image
+    from database import db
+
+    site_id = client.post("/api/sites", json={"name": "Truck Yard"}).get_json()["id"]
+    vid = client.post(
+        "/api/videos",
+        data={"site_id": site_id, "file": (io.BytesIO(_video_bytes()), "site_trucks.avi")},
+        content_type="multipart/form-data",
+    ).get_json()["id"]
+
+    buf = io.BytesIO()
+    Image.new("RGB", (400, 300), (40, 60, 80)).save(buf, format="PNG")
+    buf.seek(0)
+    client.post(f"/api/sites/{site_id}/map", data={"file": (buf, "aerial.png")}, content_type="multipart/form-data")
+    client.put(f"/api/sites/{site_id}/map/scale", json={"meters_per_pixel": 0.5})
+
+    track_file = tmp_path / "tracking_ai_survey.json"
+    track_file.write_text(
+        json.dumps(
+            {
+                "video_id": vid,
+                "job_id": 99,
+                "width": 400,
+                "height": 300,
+                "tracks": [
+                    {
+                        "track_id": 7,
+                        "class_name": "truck",
+                        "first_timestamp": 0.0,
+                        "last_timestamp": 4.0,
+                        "points": [
+                            {"t": 0.0, "frame": 0, "cx": 50, "cy": 250},
+                            {"t": 4.0, "frame": 40, "cx": 350, "cy": 250},
+                        ],
+                    }
+                ],
+                "events": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO jobs (id, video_id, status, progress, tracking_path, created_at) VALUES (99, ?, 'completed', 100, ?, '2026-01-01T00:00:00+00:00')",
+            (vid, str(track_file)),
+        )
+        conn.execute("UPDATE videos SET status = 'analysed', latest_job_id = 99 WHERE id = ?", (vid,))
+
+    client.post(
+        f"/api/sites/{site_id}/zones",
+        json={"name": "Walkway", "zone_type": "pedestrian_only", "polygon": [[0, 0], [100, 0], [100, 80], [0, 80]]},
+    )
+    client.post(
+        f"/api/sites/{site_id}/routes",
+        json={"name": "Ped Path", "entrance": "North Gate", "destination": "Office", "points": [[20, 40], [90, 40]], "width": 20},
+    )
+    client.post(
+        f"/api/sites/{site_id}/routes",
+        json={"name": "Haul Road", "entrance": "East Gate", "destination": "Bay 1", "points": [[120, 150], [320, 150]], "width": 20},
+    )
+
+    resp = client.get(f"/api/sites/{site_id}/ai-survey?video_id={vid}")
+    assert resp.status_code == 200, resp.get_json()
+    data = resp.get_json()
+    assert data["truck_guidance"]["recommended_route"]["route_name"] == "Haul Road"
+    assert any(r["route_name"] == "Ped Path" for r in data["truck_guidance"]["avoid_routes"])
+    assert len(data["truck_guidance"]["observed_vehicles"]) == 1
+    assert data["truck_guidance"]["observed_vehicles"][0]["class_name"] == "truck"
+    assert len(data["free_paths"]) >= 1
+    assert data["truck_guidance"]["suggested_path"]["source"] == "evaluated_route"
+    assert len(data["truck_guidance"]["suggested_path"]["points"]) >= 2
+    assert len(data["truck_guidance"]["suggested_path"]["instructions"]) >= 3
+
+
+def test_ai_survey_synthesizes_truck_route_without_drawn_routes(client):
+    from PIL import Image
+
+    site_id = client.post("/api/sites", json={"name": "Auto Path Yard"}).get_json()["id"]
+    buf = io.BytesIO()
+    Image.new("RGB", (400, 300), (40, 60, 80)).save(buf, format="PNG")
+    buf.seek(0)
+    client.post(f"/api/sites/{site_id}/map", data={"file": (buf, "aerial.png")}, content_type="multipart/form-data")
+    client.put(f"/api/sites/{site_id}/map/scale", json={"meters_per_pixel": 0.5})
+    client.post(f"/api/sites/{site_id}/pins", json={"label": "South Gate", "pin_type": "entrance", "x": 40, "y": 240})
+    client.post(f"/api/sites/{site_id}/pins", json={"label": "Loading Bay", "pin_type": "loading", "x": 350, "y": 80})
+    client.post(
+        f"/api/sites/{site_id}/zones",
+        json={"name": "Central Pit", "zone_type": "restricted", "polygon": [[140, 80], [260, 80], [260, 220], [140, 220]]},
+    )
+
+    resp = client.get(f"/api/sites/{site_id}/ai-survey")
+    assert resp.status_code == 200, resp.get_json()
+    body = resp.get_json()
+    path = body["truck_guidance"]["suggested_path"]
+    assert path is not None
+    assert path["source"] == "ai_grid_pathfinder"
+    assert path["start"]["label"] == "South Gate"
+    assert path["end"]["label"] == "Loading Bay"
+    assert len(path["points"]) >= 2
+    assert path["distance_m"] is not None
+    assert len(path["instructions"]) >= 3
+    assert len(body["ai_truck_routes"]) >= 2
+    assert len(body["ai_people_routes"]) >= 2
+
+    # Save a surveyor-drawn route, verify automatic re-comparison verdict & human approval
+    drawn = client.post(
+        f"/api/sites/{site_id}/routes",
+        json={
+            "name": "Surveyor Clear Path",
+            "route_type": "truck",
+            "source": "surveyor",
+            "entrance": "South Gate",
+            "destination": "Loading Bay",
+            "points": [[40, 240], [350, 240], [350, 80]],
+            "width": 24,
+        },
+    )
+    assert drawn.status_code == 201
+    drawn_id = drawn.get_json()["id"]
+
+    recomp = client.get(f"/api/sites/{site_id}/ai-survey").get_json()
+    match = next(r for r in recomp["routes"] if r["route_id"] == drawn_id)
+    assert match["route_type"] == "truck"
+    assert match["source"] == "surveyor"
+    assert match["ai_verdict"]["verdict"] == "correct"
+
+    approved = client.post(
+        f"/api/routes/{drawn_id}/approve",
+        json={"approval_status": "approved", "approved_by": "Alex", "approval_notes": "Checked on site"},
+    )
+    assert approved.status_code == 200
+    assert approved.get_json()["approval_status"] == "approved"
+    assert approved.get_json()["approved_by"] == "Alex"

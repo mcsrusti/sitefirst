@@ -141,6 +141,45 @@ def detect_and_track(model, frame, *, conf: float, class_ids: list[int] | None, 
     return objects
 
 
+def detect_image_objects(image_path: str | Path, *, conf: float = 0.25, configured_model: str | None = None) -> list[dict]:
+    """Run single-image YOLO detection (no ByteTrack state) to locate standing vehicles and people."""
+    import cv2
+
+    img = cv2.imread(str(image_path))
+    if img is None:
+        return []
+    model = get_model(configured_model)
+    results = model.predict(img, conf=float(conf), verbose=False, imgsz=640)
+    if not results:
+        return []
+    result = results[0]
+    boxes = getattr(result, "boxes", None)
+    if boxes is None or boxes.xyxy is None or len(boxes) == 0:
+        return []
+    names = class_name_map(model)
+    xyxy = boxes.xyxy.cpu().numpy()
+    confs = boxes.conf.cpu().numpy() if boxes.conf is not None else [None] * len(xyxy)
+    clss = boxes.cls.cpu().numpy() if boxes.cls is not None else [None] * len(xyxy)
+    objects = []
+    for i in range(len(xyxy)):
+        class_id = int(clss[i]) if clss[i] is not None else -1
+        x1, y1, x2, y2 = [float(v) for v in xyxy[i]]
+        objects.append(
+            {
+                "class_id": class_id,
+                "class_name": names.get(class_id, str(class_id)),
+                "confidence": float(confs[i]) if confs[i] is not None else None,
+                "x1": x1,
+                "y1": y1,
+                "x2": x2,
+                "y2": y2,
+                "cx": (x1 + x2) / 2.0,
+                "cy": (y1 + y2) / 2.0,
+            }
+        )
+    return objects
+
+
 def model_info(configured: str | None = None) -> dict:
     import torch
 
